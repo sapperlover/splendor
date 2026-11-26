@@ -14,6 +14,7 @@ import subprocess
 import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, as_completed, wait
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -32,14 +33,21 @@ from .search_inference import FrozenSearchInference, InferenceConfig
 from .search_training import SearchBudgetRandomization
 from .selfplay import TemperatureSchedule, derive_seed, label_terminal_values
 from .selfplay_data import (
-    DATA_SCHEMA_V2, DATA_SCHEMA_V3, STATE_FIELDS, commit_game, game_path, load_game,
-    pack_game, same_search_training, validate_game_arrays,
+    DATA_SCHEMA_V2, DATA_SCHEMA_V3, STATE_FIELDS, VerifiedArchive, VerifiedCollection,
+    archive_stamp, commit_game, game_path, load_game, pack_game, same_search_training,
+    validate_archives, validate_game_arrays,
 )
 
 PROTOCOL = "mcts-selfplay-v2"
 SEARCH_PROTOCOL = "determinized-puct-v2-batched"
 NUMERIC_VERSION = "frozen-fp32-card-merged-v1"
 PROGRESS_POLL_SECONDS = 1.0
+_TURN_LIMIT_ERROR = "engineering turn limit reached without formal terminal"
+_TURN_LIMIT_RETRY_PROTOCOL = "mcts-selfplay-turn-limit-retry-v1"
+
+
+class _TurnLimitReached(RuntimeError):
+    """A self-play attempt exhausted its engineering budget without a result."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,6 +269,83 @@ def _search_seeds(config: FastSelfPlayConfig, game_id: int) -> tuple[int, int]:
     return tuple(config.search_config.seed ^ derive_seed(config.seed, config.round_index, game_id, "search_world", p) for p in (0, 1))  # type: ignore[return-value]
 
 
+def _game_seed(config: FastSelfPlayConfig, game_id: int, attempt: int = 0) -> int:
+    if attempt == 0:
+        return derive_seed(config.seed, config.round_index, game_id, "game")
+    return derive_seed(config.seed, config.round_index, game_id, "game-turn-limit-retry", attempt)
+
+
+def _retry_log_path(root: Path, game_id: int) -> Path:
+    return root / "turn_limit_retries" / f"game-{game_id:06d}.json"
+
+
+def _read_retry_log(path: Path, config: FastSelfPlayConfig, fingerprint: str):
+    log = json.loads(path.read_text(encoding="utf-8"))
+    game_id = log.get("game_id")
+    attempts = log.get("attempts")
+    if (log.get("protocol") != _TURN_LIMIT_RETRY_PROTOCOL or log.get("semantic_fingerprint") != fingerprint
+            or type(game_id) is not int or not 0 <= game_id < config.num_games
+            or path.name != f"game-{game_id:06d}.json"
+            or not isinstance(attempts, list) or not attempts):
+        raise ValueError(f"invalid turn-limit retry log: {path}")
+    for attempt, entry in enumerate(attempts):
+        scene = entry["scene"]
+        if (entry["attempt"] != attempt or entry["next_game_seed"] != _game_seed(config, game_id, attempt + 1)
+                or scene["game_id"] != game_id or scene["game_seed"] != _game_seed(config, game_id, attempt)
+                or scene["trace"]["game_seed"] != scene["game_seed"]
+                or scene["trace"]["terminal_result"] is not None):
+            raise ValueError(f"invalid turn-limit retry attempt: {path}")
+    return game_id, attempts
+
+
+def _retry_attempts(root: Path, config: FastSelfPlayConfig, fingerprint: str) -> dict[int, int]:
+    attempts_by_game = {}
+    for path in (root / "turn_limit_retries").glob("game-*.json"):
+        game_id, attempts = _read_retry_log(path, config, fingerprint)
+        attempts_by_game[game_id] = len(attempts)
+    return attempts_by_game
+
+
+def _record_turn_limit(root, config, fingerprint, scene, attempt, *, legacy_failure=None):
+    game_id = scene["game_id"]
+    path = _retry_log_path(root, game_id)
+    attempts = _read_retry_log(path, config, fingerprint)[1] if path.exists() else []
+    if len(attempts) != attempt or scene["game_seed"] != _game_seed(config, game_id, attempt):
+        raise ValueError(f"turn-limit retry does not follow the recorded attempts: {path}")
+    entry = {"attempt": attempt, "next_game_seed": _game_seed(config, game_id, attempt + 1),
+             "scene": scene}
+    if legacy_failure is not None:
+        entry["legacy_failure"] = str(legacy_failure.relative_to(root))
+    _atomic_json(path, {"protocol": _TURN_LIMIT_RETRY_PROTOCOL, "semantic_fingerprint": fingerprint,
+                        "game_id": game_id, "attempts": [*attempts, entry]})
+
+
+def _adopt_turn_limit_failures(root, config, fingerprint, missing, attempts):
+    """Use a saved pre-retry failure to resume at the first replacement seed."""
+    missing = set(missing) - attempts.keys()
+    failures = root / "failures"
+    for path in sorted([*failures.glob("worker-*.json"), *failures.glob("game-*.json")]):
+        report = json.loads(path.read_text(encoding="utf-8"))
+        if report.get("error_detail") != _TURN_LIMIT_ERROR:
+            continue
+        game_id = report.get("failed_game_id", report.get("game_id"))
+        if game_id not in missing:
+            continue
+        for scene in report.get("games", [report]):
+            if scene.get("game_id") != game_id or scene.get("game_seed") != _game_seed(config, game_id):
+                continue
+            trace = scene.get("trace") or {}
+            observation = (scene.get("root_request") or {}).get("observation", {})
+            turns = [observation.get(key) for key in ("own_completed_turns", "opponent_completed_turns")]
+            if (trace.get("game_seed") != scene["game_seed"] or trace.get("terminal_result") is not None
+                    or not all(type(turn) is int for turn in turns) or sum(turns) != config.max_completed_turns):
+                continue
+            _record_turn_limit(root, config, fingerprint, scene, 0, legacy_failure=path)
+            attempts[game_id] = 1
+            missing.remove(game_id)
+            break
+
+
 def build_manifest(config: FastSelfPlayConfig) -> dict[str, Any]:
     checkpoint = Path(config.checkpoint)
     checkpoint_identity = {"path": str(checkpoint), "sha256": _sha256(checkpoint)}
@@ -343,6 +428,7 @@ class _GameSession:
     game_id: int
     evaluator: FrozenSearchInference
     model_version: str = ""
+    seed_attempt: int = field(default=0, kw_only=True)
     search_diagnostics: list[dict[str, Any]] = field(default_factory=list)
     started: float = field(default_factory=time.perf_counter)
     stepper: MatchStepper = field(init=False)
@@ -373,7 +459,7 @@ class _GameSession:
         }
 
     def __post_init__(self) -> None:
-        game_seed = derive_seed(self.config.seed, self.config.round_index, self.game_id, "game")
+        game_seed = _game_seed(self.config, self.game_id, self.seed_attempt)
         stepper_cls = MatchStepper
         if self.config.execution.backend.startswith("native_"):
             from .native_match_stepper import NativeMatchStepper
@@ -401,7 +487,7 @@ class _GameSession:
     def ensure_job(self) -> None:
         while self.stepper.terminal is None and self.job is None:
             if self.stepper.completed_player_turns >= self.config.max_completed_turns:
-                raise RuntimeError("engineering turn limit reached without formal terminal")
+                raise _TurnLimitReached(_TURN_LIMIT_ERROR)
             request = self.stepper.request
             player_id = self.stepper.engine.current_player
             encoding_started = time.perf_counter()
@@ -484,6 +570,8 @@ class _GameSession:
         }
         if self.config.data_schema == DATA_SCHEMA_V3:
             metadata["search_training"] = self.config.search_training()
+        if self.seed_attempt:
+            metadata["game_seed_attempt"] = self.seed_attempt
         if self.config.record_search_diagnostics:
             metadata["search_diagnostics"] = self.search_diagnostics
         write_started = time.perf_counter()
@@ -503,6 +591,20 @@ class _GameSession:
                 "search_rule_seconds": sum(p.stats.rule_seconds for p in self.policies),
                 "native_encoding_seconds": sum(p.stats.feature_seconds for p in self.policies),
                 "native_compute_seconds": sum(getattr(p, "native_compute_seconds", 0.0) for p in self.policies)}
+
+
+def _replace_truncated_game(session: _GameSession, root: Path, fingerprint: str) -> _GameSession:
+    # Record the interrupted attempt before using the next seed so resume
+    # restarts the same replacement if interrupted before the archive commit.
+    while True:
+        _record_turn_limit(root, session.config, fingerprint, session.failure_scene(), session.seed_attempt)
+        session = _GameSession(session.config, session.game_id, session.evaluator, session.model_version,
+                               seed_attempt=session.seed_attempt + 1)
+        try:
+            session.ensure_job()
+        except _TurnLimitReached:
+            continue
+        return session
 
 
 def _committed_game_count(root: Path) -> int:
@@ -572,6 +674,7 @@ def _collect_group(
     stat_callback: Callable[[dict[str, Any]], None] | None = None,
     evaluator: Any = None,
     window_control: Any = None,
+    retry_attempts: Mapping[int, int] | None = None,
 ) -> dict[str, Any]:
     """Collect one worker's share of games.
 
@@ -668,7 +771,8 @@ def _collect_group(
                     game_id = next(todo)
                 except StopIteration:
                     break
-                active[game_id] = _GameSession(config, game_id, evaluator, checkpoint_sha)
+                attempt = 0 if retry_attempts is None else retry_attempts.get(game_id, 0)
+                active[game_id] = _GameSession(config, game_id, evaluator, checkpoint_sha, seed_attempt=attempt)
             if not active:
                 break
             peak_active = max(peak_active, len(active))
@@ -676,7 +780,12 @@ def _collect_group(
                 failed = session
                 if session.job is not None and session.job.done:
                     session.take_result()
-                session.ensure_job()
+                try:
+                    session.ensure_job()
+                except _TurnLimitReached:
+                    if retry_attempts is None:
+                        raise
+                    active[game_id] = session = failed = _replace_truncated_game(session, root, fingerprint)
                 if session.stepper.terminal is not None:
                     game_summary = session.commit(root, fingerprint, checkpoint_sha)
                     finished_simulations += game_summary["simulations"]
@@ -868,37 +977,79 @@ def _collect_group(
     }
 
 
-def _scan_committed(root: Path, config: FastSelfPlayConfig, manifest: Mapping[str, Any]) -> dict[int, dict[str, Any]]:
-    complete: dict[int, dict[str, Any]] = {}
-    search_training = config.search_training() if config.data_schema == DATA_SCHEMA_V3 else None
+def _committed_paths(root: Path, num_games: int) -> dict[int, Path]:
+    paths = {}
     for path in sorted((root / "games").glob("game-*.npz")):
         game_id = int(path.stem.removeprefix("game-"))
-        if not 0 <= game_id < config.num_games or game_id in complete:
+        if not 0 <= game_id < num_games or game_id in paths or path != game_path(root, game_id):
             raise ValueError(f"unexpected committed game {path}")
+        paths[game_id] = path
+    return paths
+
+
+def _check_committed_metadata(path, game_id, config, manifest, search_training, metadata, seed_attempt):
+    recorded_attempt = metadata.get("game_seed_attempt", 0)
+    if (metadata.get("data_schema") != config.data_schema or
+            (search_training is not None and not same_search_training(metadata.get("search_training"), search_training)) or
+            metadata.get("semantic_fingerprint") != manifest["semantic_fingerprint"] or
+            metadata.get("checkpoint_sha256") != manifest["checkpoint_identity"]["sha256"] or
+            metadata.get("game_id") != game_id or
+            type(recorded_attempt) is not int or recorded_attempt != seed_attempt or
+            metadata.get("game_seed") != _game_seed(config, game_id, seed_attempt) or
+            metadata.get("search_seeds") != list(_search_seeds(config, game_id))):
+        raise ValueError(f"committed game identity mismatch: {path}")
+
+
+def _check_committed_games(paths: Mapping[int, Path], config: FastSelfPlayConfig,
+                           manifest: Mapping[str, Any], attempts: Mapping[int, int]) -> None:
+    search_training = config.search_training() if config.data_schema == DATA_SCHEMA_V3 else None
+    for game_id, path in paths.items():
         with np.load(path, allow_pickle=False) as archive:
             metadata = json.loads(archive["metadata_json"].tobytes().decode("utf-8"))
-        if (metadata.get("data_schema") != config.data_schema or
-                (search_training is not None and not same_search_training(metadata.get("search_training"), search_training)) or
-                metadata.get("semantic_fingerprint") != manifest["semantic_fingerprint"] or
-                metadata.get("checkpoint_sha256") != manifest["checkpoint_identity"]["sha256"] or
-                metadata.get("game_id") != game_id or
-                metadata.get("game_seed") != derive_seed(config.seed, config.round_index, game_id, "game") or
-                metadata.get("search_seeds") != list(_search_seeds(config, game_id))):
-            raise ValueError(f"committed game identity mismatch: {path}")
-        complete[game_id] = metadata
-    return complete
+        _check_committed_metadata(path, game_id, config, manifest, search_training, metadata, attempts.get(game_id, 0))
 
 
-def validate_run(root: Path, *, replay: bool = False) -> dict[str, Any]:
-    root = Path(root)
+def _validate_committed(item, *, config, manifest, search_training, replay):
+    game_id, path, seed_attempt = item
+    stat = path.stat()
+    stamp = archive_stamp(stat)
+    arrays, metadata = load_game(path)
+    _check_committed_metadata(path, game_id, config, manifest, search_training, metadata, seed_attempt)
+    counts = validate_game_arrays(arrays, metadata, expected_game_id=game_id,
+                                  fingerprint=manifest["semantic_fingerprint"],
+                                  simulations=config.search_config.simulations,
+                                  worlds=config.search_config.determinizations,
+                                  split=_split(config, game_id))
+    if replay:
+        replay_trace(metadata["trace"])
+    if archive_stamp(path.stat()) != stamp:
+        raise ValueError(f"committed game changed during validation: {path}")
+    winners = metadata["terminal_result"]["winner_ids"]
+    result_key = "draws" if len(winners) == 2 else ("p0_wins" if winners[0] == 0 else "p1_wins")
+    counts.update(data_bytes=stat.st_size, search_seconds_sum=sum(s["total_seconds"] for s in metadata["mcts_stats"]),
+                  logical_model_positions=sum(s["model_positions"] for s in metadata["mcts_stats"]))
+    counts[result_key] = 1
+    counts["samples"] = counts.pop("decisions")
+    verified = VerifiedArchive(stamp, metadata["split"], int(metadata["decision_count"]), int(metadata["policy_samples"]))
+    return game_id, counts, verified
+
+
+def validate_run(root: Path, *, replay: bool = False, validation_workers: int = 1,
+                 verified: VerifiedCollection | None = None) -> dict[str, Any]:
+    root = Path(root).resolve()
+    started = time.perf_counter()
+    if verified is not None:
+        verified.manifest = None
+        verified.archives.clear()
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     if manifest.get("protocol") != PROTOCOL:
         raise ValueError("v2 run manifest protocol mismatch")
     config = FastSelfPlayConfig.from_dict(manifest["config"])
-    committed = _scan_committed(root, config, manifest)
+    paths = _committed_paths(root, config.num_games)
+    attempts = _retry_attempts(root, config, manifest["semantic_fingerprint"])
     summary: dict[str, Any] = {
         "protocol": PROTOCOL, "expected_games": config.num_games,
-        "completed_games": len(committed), "missing_games": config.num_games - len(committed),
+        "completed_games": len(paths), "missing_games": config.num_games - len(paths),
         "p0_wins": 0, "p1_wins": 0, "draws": 0,
         "samples": 0, "policy_samples": 0, "simulations": 0,
         "data_bytes": 0, "search_seconds_sum": 0.0, "logical_model_positions": 0,
@@ -906,33 +1057,25 @@ def validate_run(root: Path, *, replay: bool = False) -> dict[str, Any]:
         "batch_failures": 0, "batch_failure_game_ids": [],
         "semantic_fingerprint": manifest["semantic_fingerprint"],
         "statistics_scope": "unavailable", "statistics_complete": False,
-        "statistics_missing_game_ids": sorted(committed),
+        "statistics_missing_game_ids": sorted(paths),
         "games_per_wall_second": None, "policy_samples_per_wall_second": None,
         "simulations_per_wall_second": None,
     }
     if config.data_schema == DATA_SCHEMA_V3:
         summary.update(low_budget_decisions=0, full_budget_decisions=0, forced_playouts=0, pruned_visits=0)
-    for game_id, metadata in committed.items():
-        path = game_path(root, game_id)
-        arrays, metadata = load_game(path)
-        counts = validate_game_arrays(arrays, metadata, expected_game_id=game_id,
-                                      fingerprint=manifest["semantic_fingerprint"],
-                                      simulations=config.search_config.simulations,
-                                      worlds=config.search_config.determinizations,
-                                      split=_split(config, game_id))
-        if replay:
-            replay_trace(metadata["trace"])
-        summary["samples"] += counts["decisions"]
-        summary["policy_samples"] += counts["policy_samples"]
-        summary["simulations"] += counts["simulations"]
-        if config.data_schema == DATA_SCHEMA_V3:
-            for name in ("low_budget_decisions", "full_budget_decisions", "forced_playouts", "pruned_visits"):
-                summary[name] += counts[name]
-        summary["data_bytes"] += path.stat().st_size
-        summary["search_seconds_sum"] += sum(s["total_seconds"] for s in metadata["mcts_stats"])
-        summary["logical_model_positions"] += sum(s["model_positions"] for s in metadata["mcts_stats"])
-        winners = metadata["terminal_result"]["winner_ids"]
-        summary["draws" if len(winners) == 2 else ("p0_wins" if winners[0] == 0 else "p1_wins")] += 1
+    committed = {}
+    checked = {}
+    search_training = config.search_training() if config.data_schema == DATA_SCHEMA_V3 else None
+    validate = partial(_validate_committed, config=config, manifest=manifest,
+                       search_training=search_training, replay=replay)
+    tasks = tuple((game_id, path, attempts.get(game_id, 0)) for game_id, path in paths.items())
+    for game_id, counts, archive in validate_archives(validate, tasks, validation_workers):
+        for name, count in counts.items():
+            if name in summary:
+                summary[name] += count
+        committed[game_id] = (counts["policy_samples"], counts["simulations"])
+        if verified is not None:
+            checked[paths[game_id]] = archive
     failure_root = root / "failures"
     batch_game_ids: set[int] = set()
     failures_by_game: dict[int, str] = {}
@@ -975,7 +1118,7 @@ def validate_run(root: Path, *, replay: bool = False) -> dict[str, Any]:
         if game_id in committed:
             continue
         summary["failed_games"] += 1
-        if detail == "engineering turn limit reached without formal terminal":
+        if detail == _TURN_LIMIT_ERROR:
             summary["engineering_truncations"] += 1
         else:
             summary["exceptions"] += 1
@@ -1008,8 +1151,8 @@ def validate_run(root: Path, *, replay: bool = False) -> dict[str, Any]:
             summary["statistics_missing_game_ids"] = sorted(set(committed) - measured)
             wall = summary.get("wall_seconds", 0.0)
             summary["games_per_wall_second"] = len(measured) / wall if wall else 0.0
-            policy_samples = sum(committed[i]["policy_samples"] for i in measured)
-            simulations = sum(s["simulations"] for i in measured for s in committed[i]["mcts_stats"])
+            policy_samples = sum(committed[i][0] for i in measured)
+            simulations = sum(committed[i][1] for i in measured)
             summary["policy_samples_per_wall_second"] = policy_samples / wall if wall else 0.0
             summary["simulations_per_wall_second"] = simulations / wall if wall else 0.0
         else:
@@ -1019,6 +1162,13 @@ def validate_run(root: Path, *, replay: bool = False) -> dict[str, Any]:
             summary["statistics_complete"] = False
             for metric in ("games", "policy_samples", "simulations"):
                 summary[f"{metric}_per_wall_second"] = None
+    summary["validation_seconds"] = time.perf_counter() - started
+    summary["validation_workers"] = min(validation_workers, len(paths))
+    summary["turn_limit_retries"] = sum(attempts.values())
+    summary["turn_limit_recovered_games"] = len(attempts.keys() & committed.keys())
+    if verified is not None:
+        verified.manifest = manifest
+        verified.archives.update(checked)
     return summary
 
 
@@ -1029,6 +1179,9 @@ def generate(
     resume: bool = False,
     progress_callback: Callable[[int, int], None] | None = None,
     progress_interval_seconds: float = PROGRESS_POLL_SECONDS,
+    validation_workers: int = 1,
+    verified: VerifiedCollection | None = None,
+    retry_turn_limits: bool = False,
 ) -> dict[str, Any]:
     """Collect the missing games of one run.
 
@@ -1037,10 +1190,15 @@ def generate(
     multi-worker runs poll the archive directory every
     ``progress_interval_seconds`` so partial progress stays visible while the
     pool is still working.
+
+    Online collection may replace a timed-out game's opening seed, recording
+    each rejected attempt before replaying the same game ID.
     """
 
     if progress_interval_seconds <= 0:
         raise ValueError("progress_interval_seconds must be positive")
+    if type(validation_workers) is not int or validation_workers < 1:
+        raise ValueError("validation_workers must be a positive integer")
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(root, os.O_RDONLY)
@@ -1061,10 +1219,16 @@ def generate(
                 raise ValueError("cannot resume an empty run")
             manifest = build_manifest(config)
             _atomic_json(manifest_path, manifest)
-        complete = _scan_committed(root, config, manifest)
+        complete = _committed_paths(root, config.num_games)
         missing = tuple(game_id for game_id in range(config.num_games) if game_id not in complete)
         if not missing:
-            return validate_run(root)
+            return validate_run(root, validation_workers=validation_workers, verified=verified)
+        fingerprint = manifest["semantic_fingerprint"]
+        attempts = _retry_attempts(root, config, fingerprint)
+        _check_committed_games(complete, config, manifest, attempts)
+        if retry_turn_limits and resume:
+            _adopt_turn_limit_failures(root, config, fingerprint, missing, attempts)
+        retry_attempts = attempts if retry_turn_limits or attempts else None
         if config.execution.backend in ("batched_cuda", "native_cuda", "native_cuda_pool") and not torch.cuda.is_available():
             raise RuntimeError(f"{config.execution.backend} requested but CUDA is unavailable")
         started = time.perf_counter()
@@ -1075,21 +1239,20 @@ def generate(
         if config.execution.backend == "native_cuda_pool":
             from .multiworker_gpu import collect as collect_gpu_pool
             results, owner_stats = collect_gpu_pool(
-                config, root, missing, manifest["semantic_fingerprint"], checkpoint_sha,
-                progress_callback, len(complete))
+                config, root, missing, fingerprint, checkpoint_sha,
+                progress_callback, len(complete), retry_attempts=retry_attempts)
             results[0]["inference"] = owner_stats["inference"]
         elif len(groups) == 1:
             results = [_collect_group(
-                config, root, groups[0], manifest["semantic_fingerprint"], checkpoint_sha,
-                completed_before=len(complete), on_game_complete=progress_callback,
+                config, root, groups[0], fingerprint, checkpoint_sha,
+                completed_before=len(complete), on_game_complete=progress_callback, retry_attempts=retry_attempts,
             )]
         else:
             with mp.Manager() as manager:
                 stop_event = manager.Event()
                 with ProcessPoolExecutor(max_workers=len(groups), mp_context=mp.get_context("spawn")) as pool:
-                    futures = [pool.submit(_collect_group, config, root, group,
-                                           manifest["semantic_fingerprint"], checkpoint_sha,
-                                           stop_event) for group in groups]
+                    futures = [pool.submit(_collect_group, config, root, group, fingerprint, checkpoint_sha,
+                                           stop_event, retry_attempts=retry_attempts) for group in groups]
                     try:
                         if progress_callback is None:
                             results = [future.result() for future in as_completed(futures)]
@@ -1198,7 +1361,7 @@ def generate(
             status["queue_backpressure_seconds"] = sum(
                 item["queue_backpressure_seconds"] for item in results)
         _atomic_json(status_path, status)
-        summary = validate_run(root)
+        summary = validate_run(root, validation_workers=validation_workers, verified=verified)
         _atomic_json(root / "summary.json", summary)
         return summary
     finally:
@@ -1213,16 +1376,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     command.add_argument("--config", type=Path, required=True)
     command.add_argument("--output", type=Path, required=True)
     command.add_argument("--resume", action="store_true")
+    command.add_argument("--validation-workers", type=int, default=1)
     for name in ("validate", "inspect"):
         command = commands.add_parser(name)
         command.add_argument("--input", type=Path, required=True)
         command.add_argument("--replay", action="store_true")
+        command.add_argument("--validation-workers", type=int, default=1)
     args = parser.parse_args(argv)
     if args.command == "generate":
         config = FastSelfPlayConfig.from_dict(json.loads(args.config.read_text(encoding="utf-8")))
-        summary = generate(config, args.output, resume=args.resume)
+        summary = generate(config, args.output, resume=args.resume, validation_workers=args.validation_workers)
     else:
-        summary = validate_run(args.input, replay=args.replay)
+        summary = validate_run(args.input, replay=args.replay, validation_workers=args.validation_workers)
     print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
     return 0
 

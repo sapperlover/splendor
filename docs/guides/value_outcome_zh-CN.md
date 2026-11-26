@@ -17,15 +17,28 @@
 
 前三轮各训练 10,000 步，第 3 轮已完成原 S1024N1（各总 1024）500 pair 面板。从第 4 轮起每轮训练 **4,000 步**，并在 4,000 步做轮末留出。每轮对原 R37 先跑零搜索 greedy **1,000 pair**，再跑配置 A 的 **1,000 pair S128N1**（各总 128），双方均用 FPU `r=0.3, c_puct=1.0`。旧高预算面板在第 3 轮结束。
 
-从仓库根目录执行。`--prepare` 冻结源码、native 扩展、牌池和配置，`--check` 只读核验第 4 轮切换边界。同一命令恢复，省略 `--rounds` 持续执行，或用绝对上限 `--rounds 4` 只跑完第 4 轮。
+云端采集采用 W14、B 桶 `[64,128,256,500]`、C 桶 `[16,32,48,64]`。worker 先把实际叶宽补齐到最小 C 桶再写 shm。同宽槽段在 C++ 中连续复制到 pinned staging，混宽批中较窄的槽段逐行扩宽。轮末搜索采用云端配置 A，默认 W12、2000 活跃局上限、B500、1 ms 合批等待。启动器缺省用 4 个 Inductor 编译线程并在 `runtime/torchinductor_cache` 复用编译缓存，显式环境变量可覆盖。[云端评测参数](evaluation_zh-CN.md#云端采集与搜索执行参数)
+
+`search_workers`、`max_batch_size`、`batch_buckets` 和 `pipeline_slots` 属于采集执行参数，不进入算法身份；同一输出目录恢复时，已提交轮保持各自冻结清单，下一未提交轮读取新配置。训练 worker 数、校验 worker 数和轮间缓存限额同样可调整。可用 `--check` 只读核对当前 source 与已有 run 的轮计划；它不会采集、训练或改写 checkpoint。
+
+从仓库根目录执行。更新 C++ 后先重编 native 扩展，构建依赖见 `pyproject.toml`。`--prepare` 冻结源码、扩展、牌池和配置，`--check` 只读核验恢复配置。省略 `--rounds` 持续执行，或用 `--rounds` 指定已提交轮数的绝对上限。
 
 ```bash
+conda run -n splendor env PYTHONPATH=src python setup.py build_ext --inplace
 conda run --no-capture-output -n splendor env PYTHONPATH=src python scripts/run_lambda_online_iteration_20261124.py --prepare
 conda run --no-capture-output -n splendor env PYTHONPATH=src python scripts/run_lambda_online_iteration_20261124.py --check
-conda run --no-capture-output -n splendor env PYTHONPATH=src python scripts/run_lambda_online_iteration_20261124.py --rounds 4
+conda run --no-capture-output -n splendor env PYTHONPATH=src python scripts/run_lambda_online_iteration_20261124.py
 ```
 
-当前执行发布位于 `runtime/lambda161924_fpu_p60k_iteration_20261124/source_4000_steps/`。第四轮仍使用已冻结的采集配置及第三轮教师。新启动器在第四轮训练开始前把更新写入运行目录的 `round_plan.json`。原 `config.json`、已提交轮的 checkpoint、评测及诊断仍按各自的冻结计划复核。
+当前执行发布位于 `runtime/lambda161924_fpu_p60k_iteration_20261124/source_cloud_gpu_defaults/`。原命令会复用已保存的采集、训练和完整评测 pair，继续尚未完成的局或 pair。历史冻结发布、`round_plan.json` 和已提交轮保留原身份。
+
+混合预算自迭代采集遇到 400 个玩家回合的工程上限时，记录失败轨迹并自动换一个开局种子补同一 `game_id`。重试种子按轮次、局号和尝试序号确定，沿用原教师、搜索配置、先手和数据划分。达到自然终局后才归档和计算 λ 标签。失败轨迹及补采种子写入 `selfplay/turn_limit_retries/game-NNNNNN.json`，恢复从已记录的下一次尝试继续。对旧版本已保存且可核对的超限现场，恢复直接补采。采集汇总用 `turn_limit_retries` 和 `turn_limit_recovered_games` 记录失败尝试次数和补齐局数。
+
+本分支默认 `training_workers=4` 且 `retained_cache_bytes=16 GiB`：训练局先由 4 个 spawn worker 并发解码并压缩到只读共享 arena，主进程按固定顺序抽样，由 4 个常驻 worker 并行整理 policy/value 批次并异步返回。共享 arena 以 `cache_bytes=16 GiB` 为容量、按完整活动 Train 池和解码压缩开销计；训练结束、进入评测之前，预取池终止，只读 arena 按 `retained_cache_bytes` 保留跨轮压缩局（当完整已用 arena 不超过限额时零拷贝保留；当 `0 < retained_cache_bytes < used_bytes` 时按限额压缩到紧凑 `memfd` 并立即释放旧 arena；为 `0` 时全部释放）。下一轮仅从内存拷贝保留的存活 Train 局到新 arena，关闭旧 arena 后再由 4 个 loader worker 增量解码新入池局。`prefetch_progress.json` 记录两类 worker PID、总局数、复用局数、增量解码局数、payload/arena 字节和预热秒数，每条训练指标记录实际 prefetch worker PID 与整理耗时。对比训练阶段墙钟时，应把预热 `warmup_seconds` 和 `training_seconds` 一并统计。内存较小的机器可用 `--retained-cache-mib 4096` 或 `--retained-cache-mib 0` 限制或关闭轮间保留，也可用 `--training-workers 0` 切回串行 LRU。全量 NPZ 校验仍使用 8 个进程。
+
+解码和批次预取 worker 各使用独立进程连接。worker 异常退出时，主进程报告阶段和 PID，回收子进程与共享映射后退出。使用原命令从最近已提交的 checkpoint 恢复。持续运行时切到串行 LRU 或关闭保留，下一轮采集开始前释放旧共享 arena，串行训练按需重新加载。
+
+在线采集完整校验每个 NPZ，通过后把清单身份、文件身份与建索引所需字段交给回放索引。归档发生变化时中止交接。`collection_validated` 分别记录全量校验与建索引耗时，`training_cache_released` 记录预取 arena 或串行 LRU 的实际释放量。训练 worker 数属于执行参数，可在原 checkpoint 上调整；并行和串行路径必须产生相同的抽样 RNG、模型与优化器状态。
 
 原发布的 native CPU 工程验证从 λ161924 起步，采集两轮共 8 局并更新 4 步，确认首轮中断恢复、次轮教师身份、回放淘汰后的标签复用以及旧 V3 归档读取。
 

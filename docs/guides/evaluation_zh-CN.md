@@ -2,6 +2,8 @@
 
 2026-11-25 起，新自迭代轮末固定做两组各 1,000 pair。先跑 CPU8 的零搜索 greedy，再按配置 A 跑双方 FPU S128N1（每方总 128，`r=0.3`、`c_puct=1.0`）。固定对手由分支配置指定，当前 λ 分支用原 R37。后续配置可复用[在线搜索预设](../../configs/entity_attention_v1/evaluation_online_search_a_fpu_r37.json)，将 `search_evaluation_every_rounds` 设为 `1`。过去每三轮 500 pair 的高预算搜索属于旧在线协议。
 
+新建正式评测统一面向云端独占 GPU。搜索使用云端配置 A，基线面向类似 4090D／16 vCPU 的实例。搜索合批上限为 1 ms，活跃局上限为 2000。当前日常和在线入口共用这套搜索执行参数。[本机独立评测](#本机独立评测)提供一套手动配置。已冻结的历史面板沿用原值。
+
 2026-11-25新增[λ第三轮实际使用final的三组模型对照](../../artifacts/lambda_online_r3_comparisons_20261125/README.md)：固定第三轮本段10000步final（累计191924），分别对原λ161924、第一轮实际使用final（累计171924）、第三轮3000步（累计184924）。每组2000pair，双方统一FPU0.3／c_puct1.0、S128N1（各总128）、配置A和共同新seed；独立完整pair恢复，正式评测未启动。
 
 2026-11-23已准备[λ161924的历史最强FPU配方／无FPU对原搜索L12](../../artifacts/lambda161924_vs_l12_fpu2000_20261123/README.md)，各2000pair、双方S128N1（总128）。FPU组λ用r0.3／c_puct1.0，无FPU组λ用None／1.5，L12始终None／1.5；共同新seed、配置A、独立完整pair恢复。正式评测未启动。
@@ -36,7 +38,7 @@ Git保留评测入口、冻结配置、模型／对手SHA、规则指纹、预�
 
 当前在线分支另有[六轮全量固定留出诊断](../../artifacts/entity_attention_r31_10k_p60k_iteration_20261023/fixed_holdout_20261023/results.md)：首段R32–R37使用R26–R31的2412个原始validation对局，39845个有效policy位置、192218个value位置；此后每六轮自动改用此前六轮留出。每轮0／100／250／500／1000／2000／3000步全量前向，与棋力评测独立；保留原2048位置小面板，但它仅轮内固定、跨轮重抽。实现／回补／恢复说明见下节。
 
-按用户要求，**新建日常搜索评测、当前在线分支的后续搜索评测统一采用配置A**。这是已完成500 pair正式对战的可用配置，不宣称全局最优，也不保证每次冷启动都在固定分钟数内完成。历史单槽面板按原配置解释，不回写结果或补跑。
+**新建日常搜索评测和当前在线分支的后续搜索评测使用云端配置 A。** 完整参数见下表。首次在目标机器跑大批量测试时，可以保持同一对 checkpoint 和种子，单独比较 12 与 14 个搜索 worker 的完成 pair/min。
 
 | 场景 | 规模／节奏 | 策略与设备 | 配置入口 |
 | --- | --- | --- | --- |
@@ -82,24 +84,26 @@ conda run --no-capture-output -n splendor env \
 
 该入口与driver共用`.iteration.lock`，不能与同一run的在线进程并行写入，同命令恢复。R32–R37的原始逐局统计和区间见[首段回补报告](../../artifacts/entity_attention_r31_10k_p60k_iteration_20261023/fixed_holdout_20261023/results.md)。R20–R31补评因冷checkpoint在未挂载T7归档内，用户已暂缓，此次未执行。
 
-### GPU执行参数：采集与搜索A
+### 云端采集与搜索执行参数
 
-| 字段 | 当前在线采集 | 日常／在线搜索A |
+| 字段 | 当前云端在线采集 | 云端日常／在线搜索 A |
 | --- | --- | --- |
 | `backend`／推理模式 | `native_cuda_pool`／compiled／native-cudagraph | 相同 |
 | `precision`／`actor_projection` | float32／false | 相同 |
-| `search_workers` | 12 | 12 |
-| `total_active_games` | **2000** | **1000** |
+| `search_workers` | **14** | 12 |
+| `total_active_games` | **2000** | **2000** |
 | `max_batch_size`／`local_microbatch` | 500／128 | 500／128 |
 | `pipeline_slots` | 2 | **2** |
-| `batch_buckets` | [16,32,64,128,192,256,384,500] | **[64,128,256,500]** |
+| `batch_buckets` | **[64,128,256,500]** | **[64,128,256,500]** |
 | `candidate_buckets` | [16,32,48,64] | **[32,48,64]** |
-| `max_batch_wait_ms` | 5 | 5 |
+| `max_batch_wait_ms` | 5 | **1** |
 | `shared_slots`／`shared_candidate_width` | 2／256 | 2／256 |
 | `torch_threads`／`native_transport` | 1／reused | 1／reused |
 | `compile_failure_policy` | fail_fast | fail_fast |
 
-这里的两槽是owner流水线，独立于每worker共享请求槽`shared_slots=2`。GPU pool配置的外层`workers=1`不代表单搜索worker，实际并行度由`search_workers=12`控制。活跃上限还受待执行局数约束：500 pair最多1000局并发，不能把采集active2000的吞吐直接外推到该评测。纯greedy的CPU8 worker路径不使用这些GPU batch／槽数参数；两侧checkpoint均零次模拟。
+两槽是 owner 流水线，每个 worker 另有两个共享请求槽。GPU pool 外层 `workers=1` 表示单 GPU owner，`search_workers` 控制搜索进程。在线 1000 pair 可占满 2000 个活跃局，日常 500 pair 最多占 1000 个。纯 greedy 用 CPU8 worker，双方均零次搜索。
+
+`run_recorded_evaluation.py` 与当前 λ 在线启动器缺省使用 `TORCHINDUCTOR_COMPILE_THREADS=4`，编译缓存共用仓库下的 `runtime/torchinductor_cache`。若云端工作目录会随实例销毁，可在启动前把 `TORCHINDUCTOR_CACHE_DIR` 指到挂载的持久盘。容器内确认 `/dev/shm` 有足够空间，云端默认建议分配至少 1 GiB。
 
 采集高预算根噪声比例 0.25，Dirichlet alpha 0.3。低预算关闭根噪声，主 policy 使用高预算有效样本，value 使用全部预算样本。前 10 个完成回合温度 1，之后 0，FP/PTP 关闭。采集使用自身的活跃数和桶列表。当前 λ 分支使用 60k 池、从第 4 轮起 4,000 更新／轮、`lr=2e-5`、policy/value 各 B256 和 16 GiB 按需 compact 缓存。
 
@@ -118,7 +122,7 @@ conda run --no-capture-output -n splendor env \
 
 同一pair使用相同开局seed交换先后手，和棋半分；当前规范目录为12贵族，每局抽3张，保存catalog指纹。上述开局库已被反复查看，属于DEV复核，不自动成为独立FINAL；确认实验需要另行预留种子。用户指定对手、预算、规模或种子时以明确要求为准。
 
-以下命令会启动正式棋力评测；本次配置整理不自动执行。命令从仓库根目录运行，示例候选是R37，输出目录应为新的：
+从仓库根目录运行。示例候选是 R37，首次执行使用新输出目录。
 
 ```bash
 conda run --no-capture-output -n splendor env PYTHONPATH=src \
@@ -129,7 +133,6 @@ conda run --no-capture-output -n splendor env PYTHONPATH=src \
 
 conda run --no-capture-output -n splendor env PYTHONPATH=src \
   OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
-  TORCHINDUCTOR_COMPILE_THREADS=1 \
   python -u scripts/run_recorded_evaluation.py \
   --config configs/entity_attention_v1/evaluation_search_a_r43.json \
   --output runtime/daily_evaluation/R37_vs_R43_search_A/evaluation.json
@@ -149,7 +152,27 @@ conda run --no-capture-output -n splendor env PYTHONPATH=src \
 
 当前 λ 在线分支的 4,000 步和新搜索协议通过启动器声明从第 4 轮切换。启动器只在该轮首个训练 checkpoint 前接受这次变更，继续读取本轮原采集清单。前三轮诊断和评测继续绑定各轮的配置。具体命令见[λ 在线恢复](value_outcome_zh-CN.md#在线混合预算自迭代)。
 
-配置A来自[三组正式搜索评测](../../artifacts/eval_speed_20261023/README.md)中的已完成执行参数。80k候选实测500 pair约33.4分钟；旧42.3分钟面板含约526秒编译，本次对应约17秒，模型／桶／热状态亦不同，不能把墙钟差全部归因于A。GPU温度、时钟与合批等待影响实际耗时；不再以寻找最优配置为当前任务。60秒吞吐窗口用于独立性能筛选时，必须预热实际两个模型、保留相同并发和搜索预算，并单独报告编译与尾段。
+云端配置 A 源于[2026-10-23 的三组搜索评测](../../artifacts/eval_speed_20261023/README.md)，当前活跃上限和等待已改为 2000 局／1 ms。旧 λ 第 4 轮的 5 ms 面板中，68.5% 的批因到期发出，这些批平均等待 4.92 ms。比较云端执行参数时使用实际两套模型、相同预算和种子，记录整组墙钟、完成 pair/min、编译和尾段。历史耗时对应当时的配置和机器。
+
+### 本机独立评测
+
+RTX 4050 Laptop 使用下列保守起点。从[双方 FPU S128N1 模板](../../configs/entity_attention_v1/evaluation_online_search_a_fpu_r37.json)复制一份到 `runtime/`，将顶层 `pairs` 改为 `500`，在 `execution` 中覆写以下字段。模型、种子、搜索预算和输出路径按本次评测填写。该组合已做配置解析，整组吞吐待实测。
+
+```json
+{
+  "search_workers": 8,
+  "total_active_games": 1000,
+  "max_batch_size": 256,
+  "local_microbatch": 64,
+  "pipeline_slots": 2,
+  "batch_buckets": [64, 128, 256],
+  "candidate_buckets": [32, 48, 64],
+  "max_batch_wait_ms": 1,
+  "shared_slots": 2
+}
+```
+
+用上文的 `run_recorded_evaluation.py` 命令执行本机副本，可以显式设 `TORCHINDUCTOR_COMPILE_THREADS=2`。纯 greedy 可直接使用 CPU8 模板。
 
 ## 可执行入口
 

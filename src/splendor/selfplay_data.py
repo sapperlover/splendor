@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import math
+import multiprocessing as mp
 import os
 import uuid
-from dataclasses import dataclass
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 import numpy as np
 
@@ -18,6 +20,49 @@ from .search_training import SearchBudgetRandomization, prune_policy_counts
 DATA_SCHEMA = "splendor-mcts-selfplay-v1"
 DATA_SCHEMA_V2 = "splendor-mcts-selfplay-v2"
 DATA_SCHEMA_V3 = "splendor-mcts-selfplay-v3"
+
+
+class ArchiveStamp(NamedTuple):
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+
+def archive_stamp(stat: os.stat_result) -> ArchiveStamp:
+    return ArchiveStamp(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedArchive:
+    stamp: ArchiveStamp
+    split: str
+    decision_count: int
+    policy_samples: int
+
+
+@dataclass(slots=True)
+class VerifiedCollection:
+    """In-process handoff from full collection validation to replay indexing."""
+
+    manifest: dict[str, Any] | None = None
+    archives: dict[Path, VerifiedArchive] = field(default_factory=dict)
+
+
+def validate_archives(function, tasks: Sequence, workers: int):
+    """Return compact validation results in archive order, including on failure."""
+    if type(workers) is not int or workers < 1:
+        raise ValueError("validation_workers must be a positive integer")
+    workers = min(workers, len(tasks))
+    if workers <= 1:
+        yield from map(function, tasks)
+        return
+    chunksize = min(32, max(1, len(tasks) // (workers * 4)))
+    with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn")) as executor:
+        yield from executor.map(function, tasks, chunksize=chunksize)
+
+
 SEARCH_TRAINING_MATRICES = ("per_world_policy_target_counts", "per_world_root_value_sums", "per_world_forced_playouts")
 STATE_FIELDS = (
     "global_features", "market_t1", "market_t1_mask", "market_t2",

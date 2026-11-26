@@ -17,6 +17,8 @@
 
 以上worker默认覆盖当前源码的`offline_train`、`offline_objectives`、`offline_scratch`、`offline_mixed_budget`、`offline_early_stopping`、`offline_finetune`、`offline_continuation`。支持普通共享batch、高预算policy／全预算value分离batch、PSW、旧终局辅助和continuation辅助。`training_workers=0`显式选择原串行供数，适合小型工程验证；不自动降级。流式统计与已接入的传输优化是公共训练器内建行为，无需再设开关。
 
+当前工作区训练在解码或预取 worker 异常退出时会报告阶段与 PID，并回收进程及共享映射。恢复沿用该实验的 checkpoint 和启动入口。已冻结的历史发布以各自源码为准。
+
 ## 缓存和恢复
 
 4 worker路径先完整预热压缩训练数据和所需辅助标签，写入一个Linux memfd；worker只读映射同一份数组，不各建一份大缓存。所选容量必须容纳**整个压缩训练池、标签及64字节对齐开销**；不足时明确报错并回收进程。它是固定训练池，不是自动淘汰的LRU。验证使用独立256MiB流式缓存，避免驱逐训练数据。

@@ -2,7 +2,7 @@
 
 新增[λ在线第三轮三组独立评测脚本](../artifacts/lambda_online_r3_comparisons_20261125/README.md)：`run_lambda_r3_used_vs_lambda161924_fpu_s128n1_2000pair_20261125.sh`、`run_lambda_r3_used_vs_r1_used_fpu_s128n1_2000pair_20261125.sh`、`run_lambda_r3_used_vs_r3_step3000_fpu_s128n1_2000pair_20261125.sh`。固定第三轮实际使用10000步final，分别对原λ、第一轮实际final、同轮3000步；三组双方均FPU0.3／c_puct1.0、S128N1、2000pair。支持prepare／只读status及同命令恢复，正式评测未启动。
 
-[`run_lambda_online_iteration_20261124.py`](run_lambda_online_iteration_20261124.py) 从第四轮起以 4,000 步继续 λ161924＋FPU 在线训练，每轮做 greedy 和双方 FPU S128N1（各总 128）各 1,000 pair。`--prepare` 冻结新版执行源码与配置，`--check` 只读检查切换边界，`--rounds` 设绝对轮数上限。[命令与数据契约](../docs/guides/value_outcome_zh-CN.md#在线混合预算自迭代)
+[`run_lambda_online_iteration_20261124.py`](run_lambda_online_iteration_20261124.py) 从第四轮起以 4,000 步继续 λ161924＋FPU 在线训练，每轮做 greedy 和双方 FPU S128N1（各总 128）各 1,000 pair。默认采集 W14、精简 B 桶，训练调用 4 worker 增量解码与跨轮 `memfd` 保留（默认 `retained_cache_bytes=16 GiB`）并异步预取，搜索评测采用云端配置 A（W12／A2000／B500／1 ms）。启动器缺省用 4 个 Inductor 编译线程和 `runtime/torchinductor_cache`，可用环境变量覆盖。`--prepare` 冻结执行源码与新版 native 扩展，`--check` 只读检查恢复，`--rounds` 设绝对轮数上限。`--training-workers` 切换共享预取 worker 数（`0` 为串行）。解码或预取 worker 异常退出后，原命令从最近已提交的 checkpoint 恢复。`--retained-cache-mib` 同时控制 4-worker 与串行模式的轮间保留上限（`0` 释放，小于当前 arena 时自动压缩），`--validation-workers` 控制全量 NPZ 校验并行度。[命令与数据契约](../docs/guides/value_outcome_zh-CN.md#在线混合预算自迭代)
 
 [`run_lambda161924_fpu_vs_l12_s128n1_2000pair_20261123.sh`](run_lambda161924_fpu_vs_l12_s128n1_2000pair_20261123.sh)与[`run_lambda161924_nofpu_vs_l12_s128n1_2000pair_20261123.sh`](run_lambda161924_nofpu_vs_l12_s128n1_2000pair_20261123.sh)：[固定λ161924对L12，各2000pair双方S128N1](../artifacts/lambda161924_vs_l12_fpu2000_20261123/README.md)。第一组λ用原初筛最高配方r0.3／c_puct1.0，第二组λ用None／1.5；L12两组均None／1.5。配置A、共同新seed，同命令恢复，支持prepare／只读status；正式评测未启动。
 
@@ -44,7 +44,7 @@
 
 [`run_r31_10k_p60k_iteration_20261023.sh`](run_r31_10k_p60k_iteration_20261023.sh)：[raw R31＋40k历史的自迭代分支](../artifacts/entity_attention_r31_10k_p60k_iteration_20261023/README.md)，每轮新采10k、池60k、lr2e-5／3000步；首轮50k、第二轮满60k。已完成6轮至谱系R37。采集12worker／2000活跃局／B500／microbatch128／双槽、16GiB回放缓存保持；后续搜索使用A（active1000、双槽、精简B/C桶），在线greedy仍CPU8 worker／1000 pair，搜索每3个本地轮次500 pair。新轮界读取源配置，已准备面板沿用冻结配置；本次不重启任务，默认无限，同命令恢复，`--check`仅检查输入。
 
-[`run_recorded_evaluation.py`](run_recorded_evaluation.py)：日常独立评测及调用／源码身份／资源记录；新增[greedy预设](../configs/entity_attention_v1/evaluation_greedy_r43.json)与[搜索A预设](../configs/entity_attention_v1/evaluation_search_a_r43.json)，候选示例固定R37、对手R43，不自动选择最新模型。完整命令、规模、预算、种子及五种场景对照见[评测指南](../docs/guides/evaluation_zh-CN.md)。
+[`run_recorded_evaluation.py`](run_recorded_evaluation.py)：云端日常独立评测，记录配置、源码身份、墙钟和资源。用[greedy 预设](../configs/entity_attention_v1/evaluation_greedy_r43.json)或[云端搜索 A](../configs/entity_attention_v1/evaluation_search_a_r43.json)复制面板，示例固定 R37 对 R43。默认用 4 个 Inductor 编译线程及共享磁盘缓存。[评测命令与本机手动配置](../docs/guides/evaluation_zh-CN.md)。
 
 2026-10-23已删除购买结算特征候选的`run_attention_first_round_20261022.sh`及专用配置／入口，方案撤回，未启动正式训练。原准备／短验证和删除前脚本见[历史记录](../artifacts/entity_attention_first_round_20261022/README.md)。
 

@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <memory>
@@ -1628,7 +1629,92 @@ public:
     }
     py::dict encoded() const {if(state.phase==4)throw std::logic_error("terminal state has no decision features");return encode(state,legal,catalog);}
 };
+template <typename T>
+static void copy_packed_rows(const T* source, T* target, size_t rows,
+                             size_t source_stride, size_t target_stride) {
+    if (source_stride == target_stride) {
+        std::memcpy(target, source, rows * source_stride * sizeof(T));
+        return;
+    }
+    for (size_t row = 0; row < rows; ++row) {
+        std::memcpy(target, source, source_stride * sizeof(T));
+        std::memset(target + source_stride, 0, (target_stride - source_stride) * sizeof(T));
+        source += source_stride;
+        target += target_stride;
+    }
+}
+
+static void gather_packed_rows(
+    const py::array_t<float, py::array::c_style>& source_floats,
+    const py::array_t<uint8_t, py::array::c_style>& source_masks,
+    py::array_t<float, py::array::c_style>& target_floats,
+    py::array_t<bool, py::array::c_style>& target_masks,
+    size_t source_offset, size_t target_offset, size_t rows,
+    size_t source_float_stride, size_t source_mask_stride,
+    size_t target_float_stride, size_t target_mask_stride) {
+    static_assert(sizeof(bool) == sizeof(uint8_t), "packed masks require one byte per element");
+    if (source_float_stride == 0 || source_mask_stride == 0 ||
+        target_float_stride < source_float_stride || target_mask_stride < source_mask_stride ||
+        source_offset + rows > size_t(source_floats.size()) / source_float_stride ||
+        source_offset + rows > size_t(source_masks.size()) / source_mask_stride ||
+        target_offset + rows > size_t(target_floats.size()) / target_float_stride ||
+        target_offset + rows > size_t(target_masks.size()) / target_mask_stride) {
+        throw std::invalid_argument("invalid packed gather span");
+    }
+    copy_packed_rows(source_floats.data() + source_offset * source_float_stride,
+                     target_floats.mutable_data() + target_offset * target_float_stride,
+                     rows, source_float_stride, target_float_stride);
+    // NativeBatch writes canonical mask bytes (0/1), also the representation in NumPy bool.
+    copy_packed_rows(source_masks.data() + source_offset * source_mask_stride,
+                     reinterpret_cast<uint8_t*>(target_masks.mutable_data()) + target_offset * target_mask_stride,
+                     rows, source_mask_stride, target_mask_stride);
+}
+
+static py::ssize_t dispatch_packed_rows(
+    const py::array_t<float, py::array::c_style>& output,
+    py::array_t<float, py::array::c_style>& results,
+    size_t output_offset, size_t result_offset, size_t rows,
+    size_t output_width, size_t result_width) {
+    const size_t output_stride = output_width + 1;
+    const size_t result_stride = result_width + 1;
+    if (results.ndim() != 1 || (output_width == 0 && output.ndim() != 1) ||
+        (output_width != 0 && (output.ndim() != 2 || size_t(output.shape(1)) != output_stride)) ||
+        result_width > output_width ||
+        output_offset + rows > size_t(output.size()) / output_stride ||
+        result_offset + rows > size_t(results.size()) / result_stride) {
+        throw std::invalid_argument("invalid pooled output span");
+    }
+    const float* source = output.data() + output_offset * output_stride;
+    float* target = results.mutable_data() + result_offset * result_stride;
+    for (size_t row = 0; row < rows; ++row) {
+        bool finite = std::isfinite(source[output_width]);
+        for (size_t column = 0; column < result_width; ++column) {
+            const float logit = source[column];
+            finite &= std::isfinite(logit);
+            target[column] = logit;
+        }
+        for (size_t column = result_width; column < output_width; ++column) {
+            finite &= std::isfinite(source[column]);
+        }
+        if (!finite) return py::ssize_t(output_offset + row);
+        target[result_width] = source[output_width];
+        source += output_stride;
+        target += result_stride;
+    }
+    return -1;
+}
+
 PYBIND11_MODULE(_native_search,m) {
+    m.def("gather_packed_rows", &gather_packed_rows,
+          py::arg("source_floats").noconvert(), py::arg("source_masks").noconvert(),
+          py::arg("target_floats").noconvert(), py::arg("target_masks").noconvert(),
+          py::arg("source_offset"), py::arg("target_offset"), py::arg("rows"),
+          py::arg("source_float_stride"), py::arg("source_mask_stride"),
+          py::arg("target_float_stride"), py::arg("target_mask_stride"));
+    m.def("dispatch_packed_rows", &dispatch_packed_rows,
+          py::arg("output").noconvert(), py::arg("results").noconvert(),
+          py::arg("output_offset"), py::arg("result_offset"), py::arg("rows"),
+          py::arg("output_width"), py::arg("result_width"));
     m.def("information_key",[](const Catalog& c,py::object source,int observer) {
         if(observer<0 || observer>1)throw std::invalid_argument("observer must be 0 or 1");
         return py::bytes(information_signature(truth_state(source,c),c,observer));

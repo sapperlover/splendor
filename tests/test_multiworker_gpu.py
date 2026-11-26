@@ -1,7 +1,7 @@
 """Real spawned search and shared slot tests with a deterministic owner."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 import uuid
 
@@ -13,14 +13,14 @@ from splendor.actor_critic import ActorCritic
 from splendor.benchmark_search import fixed_requests
 from splendor.features import FEATURE_SCHEMA_VERSION
 from splendor.mcts_policy import MCTSConfig
-from splendor.multiworker_gpu import SlotNames, _Slot, _gather, collect
+from splendor.multiworker_gpu import SlotNames, _Slot, collect
 from splendor.native_policy import _default_catalog, _extension, _native_catalog
 from splendor.ppo import TRAINING_CHECKPOINT_FORMAT_VERSION
 from splendor.replay import RULESET_ID
 from splendor.search_inference import FixedValueSearchInference, InferenceStats
 from splendor.selfplay_data import game_path, load_game
 from splendor.selfplay_fast import (
-    ExecutionConfig, FastSelfPlayConfig, _collect_group, _sha256,
+    ExecutionConfig, FastSelfPlayConfig, _GameSession, _TurnLimitReached, _collect_group, _sha256,
 )
 
 
@@ -73,6 +73,13 @@ class _FixedOwner:
         return _FixedTransfer(self, capacity, width, float_stride, mask_stride)
 
 
+class _TruncatedOriginalSession(_GameSession):
+    def ensure_job(self):
+        if self.game_id == 0 and self.seed_attempt == 0:
+            raise _TurnLimitReached("forced original-attempt truncation")
+        super().ensure_job()
+
+
 def _checkpoint(path: Path) -> Path:
     model = ActorCritic()
     torch.save({
@@ -122,12 +129,10 @@ def test_shared_layout_multiple_real_rows_and_padding():
         original = batch.arrays()
         dest = _FixedTransfer(_FixedOwner(), 2, 48, dst_probe.float_stride(), dst_probe.mask_stride())
         layout = dst_probe.packed()
-        base_float = next(item[1] for item in layout["float_fields"] if item[0] == "candidate_features")
-        base_mask = next(item[1] for item in layout["mask_fields"] if item[0] == "candidate_mask")
-        _gather(slot, 32, dest, "policy", 0, 0, 2,
-                src_probe.float_stride(), src_probe.mask_stride(),
-                dst_probe.float_stride(), dst_probe.mask_stride(),
-                base_float, base_mask, 82)
+        _extension().gather_packed_rows(
+            slot.floats, slot.masks, dest.float_staging, dest.mask_staging, 0, 0, 2,
+            src_probe.float_stride(), src_probe.mask_stride(),
+            dst_probe.float_stride(), dst_probe.mask_stride())
         float_rows = dest.float_staging.reshape(2, dst_probe.float_stride())
         mask_rows = dest.mask_staging.reshape(2, dst_probe.mask_stride())
         for name, offset, count, shape in layout["float_fields"]:
@@ -148,6 +153,112 @@ def test_shared_layout_multiple_real_rows_and_padding():
     finally:
         slot.close()
         slot.unlink()
+
+
+def test_native_dispatch_preserves_split_offsets_and_checks_padded_logits():
+    dispatch = _extension().dispatch_packed_rows
+    output = np.arange(20, dtype=np.float32).reshape(4, 5)
+    results = np.full(12, -1, dtype=np.float32)
+    assert dispatch(output, results, 1, 2, 2, 4, 2) == -1
+    np.testing.assert_array_equal(results, [-1, -1, -1, -1, -1, -1, 5, 6, 9, 10, 11, 14])
+    output[2, 3] = np.inf  # Checked although it is a padded logit for this worker.
+    assert dispatch(output, results, 1, 0, 2, 4, 2) == 2
+    values = np.array([0, 1, np.nan], dtype=np.float32)
+    assert dispatch(values, results, 1, 0, 2, 0, 0) == 2
+
+
+def test_parallel_archive_validation_reuses_current_manifest_and_checks_stamp(tmp_path, monkeypatch):
+    from splendor import alphazero_replay
+    from splendor.alphazero_replay import ReplayRun, build_replay_index
+    from splendor.search_training import SearchBudgetRandomization
+    from splendor.selfplay_data import VerifiedCollection
+    from splendor.selfplay_fast import generate, validate_run
+
+    root = tmp_path / "run"
+    cfg = replace(
+        _config(_checkpoint(tmp_path / "model.pt"), backend="native_cpu", games=2, simulations=8),
+        budget_randomization=SearchBudgetRandomization(low_simulations=4),
+    )
+    verified = VerifiedCollection()
+    generate(cfg, root, validation_workers=2, verified=verified)
+    serial = validate_run(root, replay=True)
+    parallel = generate(cfg, root, resume=True, validation_workers=2, verified=verified)
+    assert parallel["validation_workers"] == 2
+    for key in ("samples", "policy_samples", "simulations", "p0_wins", "p1_wins", "draws",
+                "low_budget_decisions", "full_budget_decisions"):
+        assert serial[key] == parallel[key]
+    run = ReplayRun(cfg.round_index, cfg.run_id, root)
+    expected = build_replay_index([run], max_games=2, validation_workers=2).games
+
+    def unexpected_read(*args):
+        pytest.fail("replay indexing reopened an already verified NPZ")
+
+    monkeypatch.setattr(alphazero_replay, "_read_game_metadata", unexpected_read)
+    monkeypatch.setattr(alphazero_replay, "load_game", unexpected_read)
+    assert build_replay_index([run], max_games=2, verified=verified).games == expected
+    expected[0].path.touch()
+    with pytest.raises(ValueError, match="archive changed after validation"):
+        build_replay_index([run], max_games=2, verified=verified)
+    with np.load(expected[0].path, allow_pickle=False) as archive:
+        invalid = {key: archive[key] for key in archive.files}
+    invalid["candidate_features"][0, 0] = np.nan
+    np.savez_compressed(expected[0].path, **invalid)
+    with pytest.raises(ValueError, match="nonfinite candidate features"):
+        validate_run(root, validation_workers=2, verified=verified)
+    assert verified.manifest is None and not verified.archives
+
+
+def test_pool_replaces_only_truncated_seed_and_validates_resume(tmp_path):
+    import json
+
+    from splendor.selfplay_fast import _atomic_json, _game_seed, build_manifest, generate
+
+    cfg = _config(_checkpoint(tmp_path / "model.pt"), games=2, active=2, simulations=2, determinizations=1)
+    root = tmp_path / "pool"
+    manifest = build_manifest(cfg)
+    _atomic_json(root / "manifest.json", manifest)
+    collect(cfg, root, (0, 1), manifest["semantic_fingerprint"], manifest["checkpoint_identity"]["sha256"],
+            evaluator=_FixedOwner(), session_factory=_TruncatedOriginalSession, retry_attempts={})
+
+    summary = generate(cfg, root, resume=True, validation_workers=2)
+    assert summary["completed_games"] == 2
+    assert summary["turn_limit_retries"] == summary["turn_limit_recovered_games"] == 1
+    _, replacement = load_game(game_path(root, 0))
+    _, ordinary = load_game(game_path(root, 1))
+    assert replacement["game_seed_attempt"] == 1 and replacement["game_seed"] == _game_seed(cfg, 0, 1)
+    assert "game_seed_attempt" not in ordinary and ordinary["game_seed"] == _game_seed(cfg, 1)
+    assert replacement["status"] == ordinary["status"] == "natural_terminal"
+    log = root / "turn_limit_retries" / "game-000000.json"
+    original = json.loads(log.read_text())
+    assert original["attempts"][0]["scene"]["game_seed"] == _game_seed(cfg, 0)
+    assert original["attempts"][0]["next_game_seed"] == replacement["game_seed"]
+    log.unlink()
+    with pytest.raises(ValueError, match="committed game identity mismatch"):
+        generate(cfg, root, resume=True)
+
+
+def test_nonpool_resumes_a_seed_logged_before_retry_started(tmp_path, monkeypatch):
+    from splendor import selfplay_fast
+
+    cfg = _config(_checkpoint(tmp_path / "model.pt"), backend="native_cpu", games=2,
+                  active=2, simulations=2, determinizations=1)
+    root = tmp_path / "serial"
+    monkeypatch.setattr(selfplay_fast, "_GameSession", _TruncatedOriginalSession)
+    record = selfplay_fast._record_turn_limit
+
+    def interrupt_after_record(*args, **kwargs):
+        record(*args, **kwargs)
+        raise InterruptedError("stop after durable retry log")
+
+    monkeypatch.setattr(selfplay_fast, "_record_turn_limit", interrupt_after_record)
+    with pytest.raises(InterruptedError, match="durable retry log"):
+        selfplay_fast.generate(cfg, root, retry_turn_limits=True)
+    monkeypatch.setattr(selfplay_fast, "_record_turn_limit", record)
+    summary = selfplay_fast.generate(cfg, root, resume=True, retry_turn_limits=True, validation_workers=2)
+    assert summary["completed_games"] == 2
+    assert summary["turn_limit_retries"] == summary["turn_limit_recovered_games"] == 1
+    _, metadata = load_game(game_path(root, 0))
+    assert metadata["game_seed_attempt"] == 1
 
 
 @pytest.mark.parametrize("pipeline_slots", [1, 2])
@@ -234,6 +345,47 @@ def test_generic_worker_and_active_limits(tmp_path, workers, active, games, batc
     assert owner["actual_search_workers"] == min(workers, active, games)
     assert owner["actual_active_limit"] == min(active, games)
     assert sum(item["peak_active_games"] for item in results) <= min(active, games)
+
+
+def test_workers_pad_shared_writes_to_candidate_buckets_for_contiguous_owner_gather(tmp_path):
+    from splendor.multiworker_gpu import _batch_trigger
+
+    checkpoint = _checkpoint(tmp_path / "weights.pt")
+    config = _config(checkpoint, games=3, workers=3, active=3, batch=4,
+                     micro=4, slots=2, simulations=2, determinizations=1)
+    config = replace(config, execution=replace(
+        config.execution, candidate_buckets=(16, 32, 48, 64)))
+    _, owner = collect(config, tmp_path / "games", (0, 1, 2), "aligned",
+                       _sha256(checkpoint), evaluator=_FixedOwner())
+
+    widths = {
+        int(width)
+        for worker in owner["worker_row_statistics"]
+        for width in worker["descriptor_width_rows"]
+    }
+    assert widths <= {0, 16, 32, 48, 64, 128}
+    assert owner["owner_gather_contiguous_parts"] > 0
+    # Mixed compiled bucket widths (e.g. 48 + 64) must still coalesce into a full
+    # batch immediately instead of stalling on max_batch_wait_ms.
+    mixed_pending = [
+        {"event": ("batch", (0, 0, 1, 128, "policy", 64, 0)), "offset": 0, "completed": 0},
+        {"event": ("batch", (1, 0, 1, 128, "policy", 48, 0)), "offset": 0, "completed": 0},
+        {"event": ("batch", (2, 0, 1, 128, "policy", 48, 0)), "offset": 0, "completed": 0},
+        {"event": ("batch", (3, 0, 1, 128, "policy", 48, 0)), "offset": 0, "completed": 0},
+    ]
+    assert _batch_trigger(mixed_pending, {0, 1, 2, 3}, {}, 500, 64, 0.0, 1.0) == "full"
+
+
+def test_fourteen_worker_pool_starts_and_completes_controlled_games(tmp_path):
+    checkpoint = _checkpoint(tmp_path / "weights.pt")
+    games = tuple(range(14))
+    config = _config(checkpoint, games=len(games), workers=14, active=len(games),
+                     batch=7, micro=2, slots=1, simulations=1, determinizations=1)
+    results, owner = collect(config, tmp_path / "games", games, "pool14",
+                             _sha256(checkpoint), evaluator=_FixedOwner())
+    assert owner["actual_search_workers"] == 14
+    assert 0 < sum(worker["peak_active_games"] for worker in results) <= 14
+    assert {game["game_id"] for worker in results for game in worker["completed"]} == set(games)
 
 
 def test_full_round_admission_is_independent_of_gpu_batch_limit(tmp_path, monkeypatch):
@@ -530,12 +682,10 @@ def test_real_gpu_pooled_logits_and_values_match_reference(tmp_path):
             state_only=False, capacity=2, width=48,
             float_stride=target.float_stride(), mask_stride=target.mask_stride())
         layout = target.packed()
-        base_float = next(item[1] for item in layout["float_fields"] if item[0] == "candidate_features")
-        base_mask = next(item[1] for item in layout["mask_fields"] if item[0] == "candidate_mask")
-        _gather(slot, 32, transfer, "policy", 0, 0, 2,
-                source.float_stride(), source.mask_stride(),
-                target.float_stride(), target.mask_stride(),
-                base_float, base_mask, 82)
+        _extension().gather_packed_rows(
+            slot.floats, slot.masks, transfer.float_staging, transfer.mask_staging, 0, 0, 2,
+            source.float_stride(), source.mask_stride(),
+            target.float_stride(), target.mask_stride())
         sink = _OutputSink(2, layout)
         transfer.begin_policy_value(sink).finish()
         assert sink.output is not None
@@ -565,8 +715,15 @@ def test_slot_generation_rejects_stale_and_duplicate_replies():
 
 
 @pytest.mark.parametrize("pipeline_slots", [1, 2])
-def test_microbatch_split_across_owner_batches_preserves_search(tmp_path, pipeline_slots):
-    from dataclasses import replace
+def test_microbatch_split_across_owner_batches_preserves_search(tmp_path, pipeline_slots, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    from splendor import multiworker_gpu
+
+    clock_offset = 0.0
+    monkeypatch.setattr(multiworker_gpu, "time",
+                        SimpleNamespace(perf_counter=lambda: time.perf_counter() + clock_offset))
     checkpoint = _checkpoint(tmp_path / "weights.pt")
     pool = _config(checkpoint, games=2, workers=1, active=2, batch=1,
                    micro=4, slots=2, simulations=3, determinizations=3)
@@ -579,6 +736,9 @@ def test_microbatch_split_across_owner_batches_preserves_search(tmp_path, pipeli
             return self.checked(super().begin_value_only(sink))
 
         def checked(self, handle):
+            nonlocal clock_offset
+            # Force the periodic supply sample while split requests remain queued.
+            clock_offset += 6.0
             floats, masks = self.float_staging.copy(), self.mask_staging.copy()
             original_finish = handle.finish
             def finish():
@@ -601,6 +761,7 @@ def test_microbatch_split_across_owner_batches_preserves_search(tmp_path, pipeli
     _collect_group(reference, reference_root, (0, 1), "controlled", _sha256(checkpoint),
                    evaluator=FixedValueSearchInference())
     assert owner["inference"]["physical_model_batches"] > results[0]["counters"]["native_batch_batches"]
+    assert any(sample["pending_slots"] and sample["pending_rows"] for sample in owner["supply_series"])
     if pipeline_slots == 2:
         assert owner["batches_prepared_while_inflight"] > 0
     for game_id in range(2):
@@ -648,12 +809,11 @@ def test_gather_two_worker_layouts_with_different_row_strides():
         layout = target.packed()
         base_float = next(item[1] for item in layout["float_fields"] if item[0] == "candidate_features")
         base_mask = next(item[1] for item in layout["mask_fields"] if item[0] == "candidate_mask")
-        for row, width in enumerate((32, 48)):
-            source = batches[row]
-            _gather(slots[row], width, dest, "policy", 0, row, 1,
-                    source.float_stride(), source.mask_stride(),
-                    target.float_stride(), target.mask_stride(),
-                    base_float, base_mask, 82)
+        for row, source in enumerate(batches):
+            _extension().gather_packed_rows(
+                slots[row].floats, slots[row].masks, dest.float_staging, dest.mask_staging, 0, row, 1,
+                source.float_stride(), source.mask_stride(),
+                target.float_stride(), target.mask_stride())
         float_rows = dest.float_staging.reshape(2, target.float_stride())
         mask_rows = dest.mask_staging.reshape(2, target.mask_stride())
         for row, batch in enumerate(batches):

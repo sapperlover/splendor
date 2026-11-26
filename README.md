@@ -1,5 +1,9 @@
 # Splendor 双人 AI
 
+新建评测默认面向云端整卡。日常和在线搜索都用配置 A（12 worker、2000 活跃局上限、B500、1 ms 合批等待）。本机评测使用指南里的手动配置。[评测配置与命令](docs/guides/evaluation_zh-CN.md)
+
+2026-11-26，λ161924＋FPU 在线入口已接入原生共享推理搬运、并行 NPZ 校验复用和 4-worker 训练预取。采集使用 W14、候选桶对齐 shm 写入及精简 B 桶；搜索评测 A 使用 2000 活跃局和 1ms 合批等待。采集达到回合上限时自动换种子补采。训练 worker 异常退出会报告并释放资源，原命令可从最近已提交的 checkpoint 恢复。[构建、配置与恢复](docs/guides/value_outcome_zh-CN.md#λ161924-与-fpu-的-60k-分支)
+
 2026-11-25，[λ＋FPU 自迭代](docs/guides/value_outcome_zh-CN.md#在线混合预算自迭代)从第四轮起每轮 4,000 步，轮末对原 R37 跑 1,000 pair greedy 和 1,000 pair 双方 FPU S128N1（各总 128）。
 
 2026-11-25已准备[λ在线第三轮实际使用模型的三组对照](artifacts/lambda_online_r3_comparisons_20261125/README.md)：第三轮final（本段10000／累计191924）分别对λ161924、第一轮final（累计171924）、第三轮3000步（累计184924）；每组2000pair，双方均FPU0.3／c_puct1.0、S128N1（各总128），共同新seed。29项回归与四模型CPU根检查通过，仅给命令，正式评测未启动，现有在线任务未改动。

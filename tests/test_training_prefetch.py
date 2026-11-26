@@ -1,5 +1,7 @@
 from dataclasses import asdict, replace
 import multiprocessing as mp
+from multiprocessing.connection import Connection
+import os
 
 import numpy as np
 import pytest
@@ -34,8 +36,8 @@ def test_four_workers_match_batches_and_commit_only_consumed_rng(continuation_po
     consumed_rng = DeterministicRng(cfg.sampling_seed)
     before_children = {p.pid for p in mp.active_children()}
     prefetch = SharedReadonlyPrefetch(index, drawer, 4)
-    pids = {p.pid for p in prefetch.pool._pool}
-    assert len(pids) == 4
+    pids = set(prefetch.train_worker_pids)
+    assert len(prefetch.loader_worker_pids) == len(pids) == 4
     try:
         for arrays, _, _ in index.cache._entries.values():
             for value in arrays.values():
@@ -186,3 +188,124 @@ def test_shared_pool_capacity_failure_is_explicit_and_reclaims_loaders(mixed, tm
         SharedReadonlyPrefetch(index, make_batch_drawer(index, value, 4), 4)
     assert not mp.active_children()
     assert index.cache.entries == 0
+
+
+def _exit_during_reply(_job):
+    original_send = Connection._send
+
+    def send_partial(connection, data):
+        original_send(connection, data[:32])
+        os._exit(19)
+
+    Connection._send = send_partial
+    return bytes(1024**2)
+
+
+@pytest.mark.parametrize("stage", ["replay-loader", "training-prefetch"])
+def test_shared_pool_worker_exit_mid_reply_releases_resources(continuation_pool, tmp_path, monkeypatch, stage):
+    import splendor.training_prefetch as prefetch_mod
+
+    cfg = continuation_pool
+    index, value, *_ = prepare_inputs(cfg, tmp_path / "inputs")
+    drawer = make_batch_drawer(index, value, cfg.learner.batch_size)
+    before_children = {p.pid for p in mp.active_children()}
+    if stage == "replay-loader":
+        monkeypatch.setattr(prefetch_mod, "_load_chunk", _exit_during_reply)
+        with pytest.raises(RuntimeError, match=r"replay-loader-1 worker PID \d+ exited unexpectedly"):
+            SharedReadonlyPrefetch(index, drawer, 2)
+    else:
+        monkeypatch.setattr(prefetch_mod, "_prepare_batch", _exit_during_reply)
+        prefetch = SharedReadonlyPrefetch(index, drawer, 2)
+        try:
+            prefetch.start(DeterministicRng(cfg.sampling_seed), 2)
+            with pytest.raises(RuntimeError, match=r"training-prefetch-1 worker PID \d+ exited unexpectedly"):
+                prefetch.next()
+        finally:
+            prefetch.close()
+    assert index.cache.entries == 0
+    assert not ({p.pid for p in mp.active_children()} - before_children)
+
+
+def test_shared_prefetch_reuse_cached_and_retained_arena_full_and_compact(continuation_pool, tmp_path, monkeypatch):
+    import splendor.training_prefetch as prefetch_mod
+
+    cfg = replace(continuation_pool, training_workers=4)
+    index, value, *_ = prepare_inputs(cfg, tmp_path / "retained")
+    drawer = make_batch_drawer(index, value, cfg.learner.batch_size)
+    train_games = index.split_games("train")
+    assert len(train_games) >= 2
+
+    # Round 1: full decode, then zero-copy retain (used_bytes <= retain_bytes).
+    first = SharedReadonlyPrefetch(index, drawer, 4, reuse_cached=True)
+    first_used = first.used_bytes
+    assert first.reused_games == 0 and first.decoded_games == len(train_games)
+    assert len(first.loader_worker_pids) == 4
+    retained = first.close(retain_bytes=index.cache.max_bytes)
+    assert retained is not None and not retained.closed
+    assert retained.used_bytes == first_used
+    assert index.cache.entries == len(train_games)
+
+    # Round 2: full reuse skips loader pool and never reloads from disk.
+    with monkeypatch.context() as patch:
+        patch.setattr(prefetch_mod, "_load_game", lambda _job: (_ for _ in ()).throw(AssertionError("unexpected disk decode")))
+        second = SharedReadonlyPrefetch(index, drawer, 4, reuse_cached=True, retained_arena=retained)
+    assert retained.closed
+    assert second.reused_games == len(train_games) and second.decoded_games == 0
+    assert second.loader_worker_pids == ()
+    reference_rng = DeterministicRng(cfg.sampling_seed)
+    prefetch_rng = DeterministicRng(cfg.sampling_seed)
+    second.start(prefetch_rng, 2)
+    for _ in range(2):
+        expected = drawer(reference_rng)
+        drawn, state, batch, value_batch, labels, seconds, _ = second.next()
+        assert state == reference_rng.snapshot() and drawn.references == expected.references
+        for actual, samples in [(batch, expected.samples), (value_batch, expected.value_samples)]:
+            wanted = collate_selfplay_samples(samples)
+            np.testing.assert_array_equal(actual.decisions.candidate_features, wanted.decisions.candidate_features)
+            np.testing.assert_array_equal(actual.policy_targets, wanted.policy_targets)
+            np.testing.assert_array_equal(actual.value_targets, wanted.value_targets)
+        assert seconds > 0 and labels
+
+    # Partial retain compacts surviving entries into a smaller memfd.
+    compact_limit = first_used - 64
+    compact = second.close(retain_bytes=compact_limit)
+    assert compact is not None and not compact.closed
+    assert 0 < compact.used_bytes <= compact_limit
+    surviving = index.cache.entries
+    assert 0 < surviving < len(train_games)
+    for arrays, _, _ in index.cache._entries.values():
+        for array in arrays.values():
+            if hasattr(array, "codes"):
+                assert not array.codes.flags.writeable and not array.values.flags.writeable
+            else:
+                assert not array.flags.writeable
+
+    # Round 3: partial reuse decodes only missing games and matches serial batches.
+    third = SharedReadonlyPrefetch(index, drawer, 4, reuse_cached=True, retained_arena=compact)
+    assert compact.closed
+    assert third.reused_games == surviving
+    assert third.decoded_games == len(train_games) - surviving
+    assert len(third.loader_worker_pids) == 4
+    reference_rng = DeterministicRng(cfg.sampling_seed)
+    prefetch_rng = DeterministicRng(cfg.sampling_seed)
+    third.start(prefetch_rng, 2)
+    for _ in range(2):
+        expected = drawer(reference_rng)
+        drawn, state, batch, value_batch, labels, seconds, _ = third.next()
+        assert state == reference_rng.snapshot() and drawn.references == expected.references
+        for actual, samples in [(batch, expected.samples), (value_batch, expected.value_samples)]:
+            wanted = collate_selfplay_samples(samples)
+            np.testing.assert_array_equal(actual.decisions.candidate_features, wanted.decisions.candidate_features)
+            np.testing.assert_array_equal(actual.policy_targets, wanted.policy_targets)
+            np.testing.assert_array_equal(actual.value_targets, wanted.value_targets)
+        assert seconds > 0 and labels
+
+    # Capacity failure while transferring a retained arena must fail cleanly with ValueError (no BufferError / fd leak).
+    retained_again = third.close(retain_bytes=index.cache.max_bytes)
+    assert retained_again is not None
+    index.cache.max_bytes = 64
+    with pytest.raises(ValueError, match="exceeds shared cache capacity"):
+        SharedReadonlyPrefetch(index, drawer, 4, reuse_cached=True, retained_arena=retained_again)
+    assert retained_again.closed
+    assert index.cache.entries == 0 and index.cache.bytes == 0
+    assert not mp.active_children()

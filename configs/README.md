@@ -10,7 +10,8 @@
 
 | 用途 | 路径 | 状态 |
 | --- | --- | --- |
-| 当前日常greedy／搜索A | [greedy](entity_attention_v1/evaluation_greedy_r43.json)、[搜索A](entity_attention_v1/evaluation_search_a_r43.json) | 固定R37对R43示例；CPU8／1000 pair与GPU A／500 pair；[参数与命令](../docs/guides/evaluation_zh-CN.md) |
+| 云端日常 greedy／搜索 A | [greedy](entity_attention_v1/evaluation_greedy_r43.json)、[搜索 A](entity_attention_v1/evaluation_search_a_r43.json) | R37 对 R43 示例，CPU8／1000 pair 与云端整卡配置 A／500 pair。[评测参数与命令](../docs/guides/evaluation_zh-CN.md) |
+| 云端在线搜索 A | [FPU S128N1](entity_attention_v1/evaluation_online_search_a_fpu_r37.json) | 当前 λ 迭代的轮末搜索模板，双方各总 128、1000 pair。 |
 | Python AZ 主配置 | `alphazero_loop.json` | 对应已有 5x500 完成 run，原冻结 config 在 runs 中 |
 | 旧θ5起点10×1000 | `az_theta5_10x1000/` | 原准备配置/命令保留，十轮源run已完成；不据此替代其棋力评测结论 |
 | 实体注意力与离线对照 | `entity_attention_v1/` | 新旧离线、smoke、混合面板；支持8 GiB离线缓存执行覆盖；[离线专题](../docs/guides/entity_attention_offline_zh-CN.md) |

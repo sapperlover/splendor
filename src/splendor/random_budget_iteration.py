@@ -5,6 +5,8 @@ import argparse
 import fcntl
 import hashlib
 import json
+import os
+import time
 import uuid
 from collections import Counter
 import ctypes
@@ -29,11 +31,12 @@ from .online_lambda import prepare_round_targets
 from .pool_iteration import panel
 from .rng import DeterministicRng
 from .selfplay import derive_seed
+from .selfplay_data import VerifiedCollection, archive_stamp
 from .selfplay_fast import ExecutionConfig, FastSelfPlayConfig, generate
 from .value_outcome import OutcomeLearner
 
 PROTOCOL = "random-budget-iteration-v1"
-COLLECTION_TUNING_FIELDS = ("max_batch_size", "batch_buckets", "pipeline_slots")
+COLLECTION_TUNING_FIELDS = ("max_batch_size", "batch_buckets", "pipeline_slots", "search_workers")
 ROUND_PLAN_FIELDS = ("updates_per_round", "validation_steps", "search_evaluation",
                      "search_evaluation_every_rounds")
 
@@ -56,6 +59,9 @@ class Config:
     updates_per_round: int = 1000
     historical_policy_fraction: float = 0.25
     cache_bytes: int = 8 * 1024**3
+    retained_cache_bytes: int = 0
+    training_workers: int = 0
+    validation_workers: int = 1
     validation_positions: int = 2048
     validation_seed: int = 36840000
     validation_steps: tuple[int, ...] = (0, 100, 250, 500, 1000)
@@ -92,9 +98,14 @@ class Config:
             if self.continuation_auxiliary is not None:
                 raise ValueError("online λ requires scalar value without continuation auxiliary")
         for name in ("new_games_per_round", "replay_max_games",
-                     "updates_per_round", "cache_bytes", "validation_positions", "search_evaluation_every_rounds"):
+                     "updates_per_round", "cache_bytes", "validation_positions",
+                     "search_evaluation_every_rounds", "validation_workers"):
             if type(getattr(self, name)) is not int or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be a positive integer")
+        if type(self.retained_cache_bytes) is not int or not 0 <= self.retained_cache_bytes <= self.cache_bytes:
+            raise ValueError("retained_cache_bytes must be in [0, cache_bytes]")
+        if type(self.training_workers) is not int or self.training_workers < 0:
+            raise ValueError("training_workers must be a nonnegative integer")
         if (not 0 < self.historical_policy_fraction <= 1 or self.validation_positions > 4096
                 or self.new_games_per_round > self.replay_max_games):
             raise ValueError("invalid historical policy fraction, validation size or replay capacity")
@@ -133,6 +144,12 @@ class Config:
             raw.pop("encoder_grad_norm_every_steps")
         if self.outcome_lambda is None:
             raw.pop("outcome_lambda")
+        if not self.retained_cache_bytes:
+            raw.pop("retained_cache_bytes")
+        if not self.training_workers:
+            raw.pop("training_workers")
+        if self.validation_workers == 1:
+            raw.pop("validation_workers")
         return raw
 
 
@@ -223,6 +240,8 @@ def check(config):
         "pool_capacity": config.replay_max_games, "policy_batch": config.learner.batch_size,
         "value_batch": config.learner.batch_size, "updates": config.updates_per_round,
         "learning_rate": config.learner.learning_rate,
+        "retained_cache_bytes": config.retained_cache_bytes, "validation_workers": config.validation_workers,
+        "training_workers": config.training_workers,
         "historical_policy_fraction": config.historical_policy_fraction,
         "first_new_policy_fraction": first_new_policy_fraction,
         **({"first_evicted_history_games": first_evicted_history_games} if config.initial_history_eviction else {}),
@@ -358,6 +377,9 @@ def _algorithm_config(raw):
     # Its immutable identity is checked separately in FixedHoldout.
     values.pop("fixed_holdout", None)
     values.pop("six_round_holdout", None)
+    values.pop("retained_cache_bytes", None)
+    values.pop("validation_workers", None)
+    values.pop("training_workers", None)
     values["selfplay"] = _fixed_collection_config(raw["selfplay"])
     # Evaluation size and inference execution do not alter the learner/replay.
     # Each prepared panel keeps its own immutable configuration when resumed.
@@ -422,16 +444,18 @@ def _round_plan(config, output, state, from_round, *, publish):
     return from_round, tuple(original["validation_steps"])
 
 
-def run(config, output, *, rounds=None, max_steps_this_session=None, config_path=None, round_plan_from=None):
+def run(config, output, *, rounds=None, max_steps_this_session=None, config_path=None,
+        round_plan_from=None, execution_overrides=None):
     original, preflight = check(config)
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     with (output / ".iteration.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return _run(config, output, original, preflight, rounds, max_steps_this_session, config_path, round_plan_from)
+        return _run(config, output, original, preflight, rounds, max_steps_this_session, config_path,
+                    round_plan_from, execution_overrides or {})
 
 
-def _run(config, output, original, preflight, rounds, budget, config_path, round_plan_from):
+def _run(config, output, original, preflight, rounds, budget, config_path, round_plan_from, execution_overrides):
     torch.set_num_threads(1)
     frozen, state_path = output / "config.json", output / "state.json"
     if frozen.exists():
@@ -444,30 +468,56 @@ def _run(config, output, original, preflight, rounds, budget, config_path, round
         write_json(state_path, state)
     revision = _round_plan(config, output, state, round_plan_from, publish=True)
     session = uuid.uuid4().hex
-    write_json(output / "source" / session / "identity.json", source_identity(Path.cwd(), output / "source" / session))
+    write_json(output / "source" / session / "identity.json",
+               source_identity(Path.cwd(), output / "source" / session)
+               | {"training_workers": config.training_workers,
+                  "torchinductor_compile_threads": os.environ.get("TORCHINDUCTOR_COMPILE_THREADS")})
     original_keys = {_key(g) for g in original}
     eligibility_cache = {}
     auxiliary = (ContinuationAuxiliaryConfig(**config.continuation_auxiliary)
                  if config.continuation_auxiliary is not None else None)
     learner_type = OutcomeLearner if config.outcome_lambda is not None else AlphazeroLearner
     cache = CompactGameCache(config.cache_bytes, continuation_auxiliary=auxiliary)
+    retained_arena = [None]
     holdout_settings = config.six_round_holdout if config.six_round_holdout is not None else config.fixed_holdout
     holdout_schedule = (HoldoutSchedule(holdout_settings, output, config.learner.device,
                         six_rounds=config.six_round_holdout is not None) if holdout_settings is not None else None)
     if holdout_schedule is not None:
         holdout_schedule.backfill_completed(state["completed_rounds"], config.validation_steps, revision)
+    try:
+        return _run_rounds(
+            config, output, original, state, state_path, revision, session,
+            original_keys, eligibility_cache, auxiliary, learner_type, cache,
+            retained_arena, holdout_schedule, rounds, budget, config_path, execution_overrides,
+        )
+    finally:
+        if retained_arena[0] is not None:
+            cache.trim_to(0)
+            retained_arena[0].close()
+            retained_arena[0] = None
+
+
+def _run_rounds(
+    config, output, original, state, state_path, revision, session,
+    original_keys, eligibility_cache, auxiliary, learner_type, cache,
+    retained_arena, holdout_schedule, rounds, budget, config_path, execution_overrides,
+):
     while rounds is None or len(state["completed_rounds"]) < rounds:
         if budget is not None and budget <= 0:
             break
         r = len(state["completed_rounds"])
         if config_path is not None:
-            updated = Config.from_dict(read_json(Path(config_path)))
+            updated = Config.from_dict(read_json(Path(config_path)) | execution_overrides)
             if _algorithm_config(updated.to_dict()) != _algorithm_config(config.to_dict()):
                 raise ValueError("runtime update requires identical frozen algorithm configuration")
             if (updated.fixed_holdout, updated.six_round_holdout) != (config.fixed_holdout, config.six_round_holdout):
                 raise ValueError("changing fixed holdout requires restarting at a checkpoint boundary")
             ExecutionConfig(**updated.selfplay.execution)
             config = updated
+        if retained_arena[0] is not None and (not config.training_workers or not config.retained_cache_bytes):
+            cache.trim_to(0)
+            retained_arena[0].close()
+            retained_arena[0] = None
         fixed_holdout = holdout_schedule.for_iteration(r+1) if holdout_schedule is not None else None
         write_json(output / "source" / session / f"config-iteration-{r+1:03d}.json", config.to_dict())
         data_round = config.last_round + r
@@ -482,17 +532,27 @@ def _run(config, output, original, preflight, rounds, budget, config_path, round
         _emit("collect_start", iteration=r+1, games=config.new_games_per_round,
               execution={name: getattr(collection_config.execution, name) for name in COLLECTION_TUNING_FIELDS})
         devices = list(range(torch.cuda.device_count())) if config.learner.device == "cuda" else []
+        verified = VerifiedCollection()
         with torch.random.fork_rng(devices=devices):
             try:
                 collection = generate(collection_config, stage / "selfplay",
                     resume=(stage / "selfplay/manifest.json").exists(),
+                    validation_workers=config.validation_workers, verified=verified, retry_turn_limits=True,
                     progress_callback=lambda done, total: _emit("collect_progress", iteration=r+1, completed=done, total=total))
             finally:
                 _release_inference_memory()
         if collection["completed_games"] != config.new_games_per_round or collection["missing_games"]:
             raise ValueError("collection is incomplete")
+        index_started = time.perf_counter()
         incoming = build_replay_index([ReplayRun(data_round, raw["run_id"], stage / "selfplay")],
-            max_games=config.new_games_per_round, state_path=stage / "collection_index.json")
+            max_games=config.new_games_per_round, state_path=stage / "collection_index.json",
+            validation_workers=config.validation_workers, verified=verified)
+        _emit("collection_validated", iteration=r+1, games=len(incoming.games),
+              validation_seconds=collection.get("validation_seconds"),
+              validation_workers=config.validation_workers,
+              turn_limit_retries=collection.get("turn_limit_retries", 0),
+              turn_limit_recovered_games=collection.get("turn_limit_recovered_games", 0),
+              index_seconds=time.perf_counter() - index_started)
         previous = original
         if r:
             prior = state["completed_rounds"][-1]["snapshot"]
@@ -501,8 +561,11 @@ def _run(config, output, original, preflight, rounds, budget, config_path, round
             previous = read_json(Path(prior["path"]))["games"]
         new_records = []
         for game in incoming.games:
-            stat = game.path.stat()
-            new_records.append(game.to_dict() | {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
+            stamp = archive_stamp(game.path.stat())
+            evidence = verified.archives.get(game.path)
+            if evidence is not None and stamp != evidence.stamp:
+                raise ValueError(f"collection archive changed after validation: {game.path}")
+            new_records.append(game.to_dict() | {"size": stamp.size, "mtime_ns": stamp.mtime_ns})
         active, removed = retain_games(previous, new_records, original_keys, config, data_round)
         if fixed_holdout is not None:
             check_disjoint(fixed_holdout.manifest, active)
@@ -596,10 +659,53 @@ def _run(config, output, original, preflight, rounds, budget, config_path, round
             holdout_schedule.backfill([{"iteration": r+1,
                 "snapshot": {"path": str(snapshot_path), "sha256": sha256(snapshot_path)}}],
                 [s for s in config.validation_steps if s <= learner.round_train_step])
-        writer = HybridReferenceWriter(stage / "usage", session, {"policy": identity, "value": identity},
-            (config.learner.batch_size, config.learner.batch_size), ("policy", "value"))
+        remaining_steps = config.updates_per_round - learner.round_train_step
+        if budget is not None:
+            remaining_steps = min(remaining_steps, budget)
+        prefetch = None
+        prefetch_info = None
+        writer = None
         before = learner.round_train_step
+        prefetch_released_games = prefetch_released_bytes = 0
+        training_ok = False
         try:
+            if config.training_workers and remaining_steps > 0:
+                from .training_prefetch import SharedReadonlyPrefetch
+                write_json(stage / "prefetch_progress.json", {
+                    "status": "warming", "workers": config.training_workers,
+                    "games": len(train_games)})
+                prefetch_step = learner.round_train_step
+
+                def draw_prefetch_batch(rng):
+                    nonlocal prefetch_step
+                    prefetch_step += 1
+                    return draw_batch(
+                        old_policy, new_policy, value, rng, config.learner.batch_size,
+                        prefetch_step, new_games, len(active), original_keys)
+
+                previous_arena, retained_arena[0] = retained_arena[0], None
+                prefetch = SharedReadonlyPrefetch(
+                    index,
+                    draw_prefetch_batch,
+                    config.training_workers,
+                    progress=lambda row: _emit("prefetch_load", iteration=r+1, **row),
+                    reuse_cached=True,
+                    retained_arena=previous_arena)
+                prefetch_info = {
+                    "workers": config.training_workers,
+                    "loader_worker_pids": list(prefetch.loader_worker_pids),
+                    "train_worker_pids": list(prefetch.train_worker_pids),
+                    "loaded_games": len(prefetch.specifications),
+                    "reused_games": prefetch.reused_games,
+                    "decoded_games": prefetch.decoded_games,
+                    "payload_bytes": cache.bytes,
+                    "arena_bytes": prefetch.used_bytes,
+                    "warmup_seconds": prefetch.warmup_seconds,
+                }
+                write_json(stage / "prefetch_progress.json", {"status": "ready", **prefetch_info})
+            writer = HybridReferenceWriter(
+                stage / "usage", session, {"policy": identity, "value": identity},
+                (config.learner.batch_size, config.learner.batch_size), ("policy", "value"))
             training = run_training_round(learner, steps_target=config.updates_per_round, current_pool=value,
                 history_pool=None, validation_samples=validation_samples, validation_games=len(validation.games),
                 checkpoint_dir=checkpoints, metrics_path=stage / "training_metrics.jsonl", reference_writer=writer,
@@ -610,10 +716,28 @@ def _run(config, output, original, preflight, rounds, budget, config_path, round
                 encoder_grad_norm_every_steps=config.encoder_grad_norm_every_steps,
                 checkpoint_callback=lambda current, path: observe(current, path) if current.round_train_step in config.validation_steps else None,
                 max_steps_this_session=budget,
+                batch_prefetch=prefetch,
                 progress_callback=lambda row: _emit("train_progress", iteration=r+1, step=row["round_train_step"],
                     policy_loss=row["policy_loss"], value_loss=row["value_loss"]) if row["round_train_step"] % 50 == 0 else None)
+            training_ok = True
         finally:
-            writer.close()
+            try:
+                if prefetch is not None:
+                    before_games, before_bytes = cache.entries, cache.bytes
+                    retain_bytes = (
+                        config.retained_cache_bytes
+                        if training_ok and learner.round_train_step >= config.updates_per_round
+                        else 0
+                    )
+                    retained_arena[0] = prefetch.close(retain_bytes=retain_bytes)
+                    prefetch_released_games = before_games - cache.entries
+                    prefetch_released_bytes = before_bytes - cache.bytes
+            finally:
+                if writer is not None:
+                    writer.close()
+        training["training_workers"] = config.training_workers
+        if prefetch_info is not None:
+            training["prefetch"] = prefetch_info
         write_json(stage / "training.json", training)
         if budget is not None:
             budget -= learner.round_train_step-before
@@ -622,16 +746,27 @@ def _run(config, output, original, preflight, rounds, budget, config_path, round
         final = checkpoints / "final.pt"
         if not final.exists():
             learner.save(final)
-        # Evaluation and the next collection do not consume training arrays.
-        # Drop sampled views as well as the LRU's references before collecting.
-        released_bytes = cache.bytes
-        released_games = cache.retain(())
+        # Release sample views and bound the resident cache during evaluation and
+        # collection. The next replay snapshot prunes keys that leave the pool.
+        prior_cache_bytes = cache.bytes
+        retained_cache_bytes = config.retained_cache_bytes
+        released_games = cache.trim_to(retained_cache_bytes)
+        released_bytes = prior_cache_bytes - cache.bytes
+        if retained_arena[0] is not None and cache.entries == 0:
+            retained_arena[0].close()
+            retained_arena[0] = None
+        released_games += prefetch_released_games
+        released_bytes += prefetch_released_bytes
         del learner, index, old_policy, new_policy, value, validation
         del validation_draws, validation_samples, observe
         _release_inference_memory()
         heap_trimmed = _trim_cpu_heap()
         _emit("training_cache_released", iteration=r+1, released_games=released_games,
-              released_bytes=released_bytes, cache_bytes=cache.bytes, heap_trimmed=heap_trimmed)
+              released_bytes=released_bytes, cache_bytes=cache.bytes,
+              retained_arena_bytes=0 if retained_arena[0] is None else retained_arena[0].used_bytes,
+              retained_cache_limit_bytes=retained_cache_bytes,
+              configured_retained_cache_limit_bytes=config.retained_cache_bytes,
+              training_workers=config.training_workers, heap_trimmed=heap_trimmed)
         evaluations = {}
         if fixed_holdout is not None:
             result_path = fixed_holdout.output / "rounds" / f"round-{r:03d}" / "fixed_holdout" / f"step-{config.updates_per_round:09d}.json"
@@ -661,10 +796,20 @@ def main():
     parser.add_argument("--rounds", type=int, help="absolute completed-round target; omitted means continuous")
     parser.add_argument("--max-steps-this-session", type=int)
     parser.add_argument("--round-plan-from", type=int, help="first round for an explicit training/search schedule change")
+    parser.add_argument("--retained-cache-mib", type=int, help="cap for the warm replay cache between rounds")
+    parser.add_argument("--training-workers", type=int, help="shared readonly prefetch workers for training (0 = serial)")
+    parser.add_argument("--validation-workers", type=int, help="parallel archive validation workers")
     args = parser.parse_args()
     if args.round_plan_from is not None and args.round_plan_from <= 0:
         parser.error("--round-plan-from must be positive")
-    config = Config.from_dict(read_json(args.config))
+    execution_overrides = {}
+    if args.retained_cache_mib is not None:
+        execution_overrides["retained_cache_bytes"] = args.retained_cache_mib * 1024**2
+    if args.training_workers is not None:
+        execution_overrides["training_workers"] = args.training_workers
+    if args.validation_workers is not None:
+        execution_overrides["validation_workers"] = args.validation_workers
+    config = Config.from_dict(read_json(args.config) | execution_overrides)
     if args.check:
         info = check(config)[1]
         if args.round_plan_from is not None and args.output is not None and (args.output / "config.json").is_file():
@@ -676,7 +821,8 @@ def main():
     if args.output is None or (args.rounds is not None and args.rounds <= 0) or (args.max_steps_this_session is not None and args.max_steps_this_session <= 0):
         parser.error("provide --output and positive optional round/step limits")
     run(config, args.output, rounds=args.rounds, max_steps_this_session=args.max_steps_this_session,
-        config_path=args.config.resolve(), round_plan_from=args.round_plan_from)
+        config_path=args.config.resolve(), round_plan_from=args.round_plan_from,
+        execution_overrides=execution_overrides)
 
 
 if __name__ == "__main__":

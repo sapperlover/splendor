@@ -1,10 +1,9 @@
 """Run one existing fixed panel with the AZ invocation/resource ledger."""
 from __future__ import annotations
 import argparse
+import os
 import time
 from pathlib import Path
-from splendor.alphazero_recording import DiagnosticsConfig, InvocationRecorder, read_json, write_json
-from splendor.evaluation import FixedEvaluationConfig, run_fixed_evaluation
 
 
 def main():
@@ -16,6 +15,14 @@ def main():
     args = parser.parse_args()
     if args.progress_every <= 0:
         parser.error("--progress-every must be positive")
+    for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        os.environ.setdefault(name, "1")
+    os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "4")
+    os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(Path(__file__).resolve().parents[1] / "runtime/torchinductor_cache"))
+
+    from splendor.alphazero_recording import DiagnosticsConfig, InvocationRecorder, read_json, write_json
+    from splendor.evaluation import FixedEvaluationConfig, run_fixed_evaluation
+
     config = FixedEvaluationConfig.from_dict(read_json(args.config))
     output = args.output.resolve()
     ledger_root = output.parent / "recording" / output.stem

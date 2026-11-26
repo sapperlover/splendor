@@ -1525,7 +1525,10 @@ def run_fixed_evaluation(
                 raise
 
         store.invalidate()
-        records = store.games()
+        records = {
+            pair_id: sorted(game_records, key=lambda record: record.get("game_in_pair", -1))
+            for pair_id, game_records in store.games().items()
+        }
         summary = _evaluation_summary_from_records(
             config,
             records,

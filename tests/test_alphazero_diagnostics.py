@@ -226,6 +226,8 @@ def test_hard_kill_reports_lower_bound_instead_of_false_throughput(tmp_path):
 
 
 def test_external_panel_wrapper_preserves_config_and_resume_ledger(tmp_path, monkeypatch):
+    from splendor import evaluation
+
     root = Path(__file__).resolve().parents[1]
     spec = importlib.util.spec_from_file_location("recorded_eval_test", root / "scripts/run_recorded_evaluation.py")
     module = importlib.util.module_from_spec(spec)
@@ -242,16 +244,31 @@ def test_external_panel_wrapper_preserves_config_and_resume_ledger(tmp_path, mon
         summary = {"completed_pairs": 200, "total_pairs": 200, "passed": True}
         write_json(path, summary)
         return SimpleNamespace(summary=summary)
-    monkeypatch.setattr(module, "run_fixed_evaluation", fixed)
+    monkeypatch.setattr(evaluation, "run_fixed_evaluation", fixed)
+    compile_settings = {
+        "TORCHINDUCTOR_COMPILE_THREADS": "2",
+        "TORCHINDUCTOR_CACHE_DIR": str(tmp_path / "cache"),
+    }
+    for name in (*compile_settings, "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
     args = ["run_recorded_evaluation.py", "--config", str(cfg), "--output", str(output)]
     monkeypatch.setattr(sys, "argv", args)
     assert module.main() == 0
+    for name, override in compile_settings.items():
+        monkeypatch.setenv(name, override)
     monkeypatch.setattr(sys, "argv", args + ["--resume"])
     assert module.main() == 0
     assert seen[0][0].bootstrap_seed == raw["bootstrap_seed"]
     assert seen[0][0].execution == raw["execution"]
     assert seen[0][0].policy_a.checkpoint == seen[1][0].policy_a.checkpoint
     assert [value[1] for value in seen] == [False, True]
-    sessions = sorted((output.parent / "recording/panel/recording/sessions").glob("*.json"))
+    recording = output.parent / "recording/panel/recording"
+    sessions = sorted((recording / "sessions").glob("*.json"))
     assert len(sessions) == 2
     assert sorted(read_json(p)["end_state"]["new_completed_pairs"] for p in sessions) == [0, 200]
+    environments = [read_json(path)["environment"] for path in (recording / "identities").glob("*.json")]
+    assert {env["performance_environment"]["TORCHINDUCTOR_COMPILE_THREADS"] for env in environments} == {"4", "2"}
+    assert {env["compile_cache"]["path"] for env in environments} == {
+        str(root / "runtime/torchinductor_cache"), compile_settings["TORCHINDUCTOR_CACHE_DIR"],
+    }

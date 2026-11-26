@@ -144,7 +144,11 @@ def test_formal_r31_configuration_preserves_the_iteration_protocol():
     latest = read_json(root / "artifacts/collection_tuning_20261022/configs/full_attention_best_4000.json")["execution"]
     assert config["selfplay"]["execution"] == latest
     evaluation_a = read_json(root / "configs/entity_attention_v1/evaluation_search_a_r43.json")["execution"]
-    assert config["search_evaluation"]["execution"] == evaluation_a
+    assert (evaluation_a["search_workers"], evaluation_a["total_active_games"],
+            evaluation_a["max_batch_wait_ms"]) == (12, 2000, 1)
+    historical_search = config["search_evaluation"]["execution"]
+    assert (historical_search["search_workers"], historical_search["total_active_games"],
+            historical_search["max_batch_wait_ms"]) == (12, 1000, 5)
     from splendor.six_round_holdout import check_settings
     holdout = check_settings(config.pop("six_round_holdout"))
     assert holdout["lineage_rounds"] == [26, 27, 28, 29, 30, 31]

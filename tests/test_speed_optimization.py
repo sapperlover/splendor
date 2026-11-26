@@ -9,7 +9,8 @@ import torch
 from splendor.actor_critic import ActorCritic
 from splendor.evaluation import FixedEvaluationConfig, SerializablePolicySpec, run_fixed_evaluation
 from splendor.features import FEATURE_SCHEMA_VERSION
-from splendor.multiworker_gpu import _batch_trigger, _gather
+from splendor.multiworker_gpu import _batch_trigger
+from splendor.native_policy import _extension
 from splendor.ppo import TRAINING_CHECKPOINT_FORMAT_VERSION
 from splendor.replay import RULESET_ID
 
@@ -40,8 +41,8 @@ def test_batch_supply_multiple_slots_split_and_mixed_kinds():
     assert _batch_trigger(pending, {0, 1}, {}, 500, 64, 1., 2.) is None
 
 
-@pytest.mark.parametrize('src_width,dst_width,kind', [(3, 3, 'policy'), (2, 3, 'policy'), (0, 0, 'value')])
-def test_gather_nonzero_offsets_and_tail(src_width, dst_width, kind):
+@pytest.mark.parametrize('src_width,dst_width', [(3, 3), (2, 3), (0, 0)])
+def test_gather_nonzero_offsets_and_tail(src_width, dst_width):
     from types import SimpleNamespace
     base_float, base_mask, action_dim = 7, 4, 2
     sf, sm = base_float + src_width * action_dim, base_mask + src_width
@@ -50,7 +51,8 @@ def test_gather_nonzero_offsets_and_tail(src_width, dst_width, kind):
                              masks=np.arange(4 * sm, dtype=np.uint8) % 2)
     dest = SimpleNamespace(float_staging=np.full(5 * df, -99., dtype=np.float32),
                            mask_staging=np.ones(5 * dm, dtype=np.bool_))
-    _gather(source, src_width, dest, kind, 1, 2, 2, sf, sm, df, dm, base_float, base_mask, action_dim)
+    _extension().gather_packed_rows(source.floats, source.masks, dest.float_staging, dest.mask_staging,
+                                   1, 2, 2, sf, sm, df, dm)
     actual_f, actual_m = dest.float_staging.reshape(5, df), dest.mask_staging.reshape(5, dm)
     np.testing.assert_array_equal(actual_f[2:4, :sf], source.floats.reshape(4, sf)[1:3])
     np.testing.assert_array_equal(actual_m[2:4, :sm], source.masks.reshape(4, sm)[1:3])

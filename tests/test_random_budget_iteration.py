@@ -35,6 +35,39 @@ def test_policy_quotas_are_exact_cumulative_sixths():
             assert total == step * 256 * numerator // 6
 
 
+def test_online_pipeline_uses_four_worker_training_and_pool14_defaults():
+    root = Path(__file__).resolve().parents[1]
+    config = json.loads(
+        (root / "configs/entity_attention_v1/lambda161924_fpu_p60k_iteration_20261124.json").read_text())
+    cfg = iteration.Config.from_dict(config)
+    assert cfg.training_workers == 4
+    assert cfg.retained_cache_bytes == 17179869184
+    assert cfg.selfplay.execution["search_workers"] == 14
+    assert cfg.selfplay.execution["batch_buckets"] == [64, 128, 256, 500]
+    assert cfg.selfplay.execution["candidate_buckets"] == [16, 32, 48, 64]
+    cloud = cfg.search_evaluation["execution"]
+    assert {name: cloud[name] for name in (
+        "backend", "search_workers", "total_active_games", "max_batch_size", "local_microbatch",
+        "pipeline_slots", "batch_buckets", "candidate_buckets", "max_batch_wait_ms", "shared_slots",
+        "shared_candidate_width", "precision", "compile_mode",
+    )} == {
+        "backend": "native_cuda_pool", "search_workers": 12, "total_active_games": 2000,
+        "max_batch_size": 500, "local_microbatch": 128, "pipeline_slots": 2,
+        "batch_buckets": [64, 128, 256, 500], "candidate_buckets": [32, 48, 64],
+        "max_batch_wait_ms": 1, "shared_slots": 2, "shared_candidate_width": 256,
+        "precision": "float32", "compile_mode": "native-cudagraph",
+    }
+    for path in (
+        root / "configs/entity_attention_v1/evaluation_online_search_a_fpu_r37.json",
+        root / "configs/entity_attention_v1/evaluation_search_a_r43.json",
+    ):
+        execution = json.loads(path.read_text())["execution"]
+        assert execution == cloud
+    launcher = (root / "scripts/run_lambda_online_iteration_20261124.py").read_text()
+    assert 'env.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "4")' in launcher
+    assert "source_cloud_gpu_defaults" in launcher
+
+
 def test_random_old_eviction_then_online_fifo_and_no_reentry():
     cfg = SimpleNamespace(replay_max_games=24, retention_seed=39)
     original = [{"round_index": r, "game_id": i} for r in range(5) for i in range(4)]
@@ -131,7 +164,8 @@ def driver_case(tmp_path, monkeypatch, *, outcome_lambda=None):
     cfg = iteration.Config(run_id="tiny", initial_checkpoint={"path":str(checkpoint),"sha256":sha256(checkpoint)},
         history_manifest={"path":str(manifest),"sha256":sha256(manifest)}, first_round=1,last_round=1,
         expected_games_per_round=2,new_games_per_round=2,replay_max_games=4,updates_per_round=2,
-        historical_policy_seed=8,retention_seed=9,validation_positions=4,validation_steps=(0,1,2),cache_bytes=1024**2,
+        historical_policy_seed=8,retention_seed=9,validation_positions=4,validation_steps=(0,1,2),
+        cache_bytes=1024**2,training_workers=0,
         selfplay=SelfPlaySection(search_config={"simulations":16,"determinizations":1},execution={"backend":"native_cpu"},
             add_root_noise=True,temperature_schedule={},validation_fraction=.5,max_completed_turns=400,
             budget_randomization={"low_simulations":4,"low_probability":.75}),
@@ -215,6 +249,122 @@ def test_online_lambda_resumes_and_reuses_labels_from_each_collection(tmp_path, 
     assert a.sampling_rng_state == b.sampling_rng_state
     assert all(torch.equal(a.model_state_dict[key], value) for key, value in b.model_state_dict.items())
     assert a.replay_identity["outcome_targets_digest"] == _digest(second)
+
+
+def test_four_worker_prefetch_matches_serial_and_records_concurrent_decode(tmp_path, monkeypatch):
+    serial_cfg = driver_case(tmp_path, monkeypatch, outcome_lambda=0.8)
+    # Non-divisible new_policy_quota (batch_size=5, new/total=2/4 -> 2,3,2,3,2,3)
+    # catches stale step reads across prefetched batches.
+    serial_cfg = replace(
+        serial_cfg,
+        updates_per_round=6,
+        validation_steps=(0, 3, 6),
+        learner=replace(serial_cfg.learner, batch_size=5),
+    )
+    parallel_cfg = replace(serial_cfg, training_workers=4)
+    serial = iteration.run(serial_cfg, tmp_path / "serial", rounds=1)
+    parallel = iteration.run(parallel_cfg, tmp_path / "parallel", rounds=1)
+
+    a, b = [load_alphazero_checkpoint(state["latest_checkpoint"]["path"])
+            for state in (serial, parallel)]
+    assert a.sampling_rng_state == b.sampling_rng_state
+    torch.testing.assert_close(a.torch_cpu_rng_state, b.torch_cpu_rng_state, rtol=0, atol=0)
+    for name, expected in a.model_state_dict.items():
+        torch.testing.assert_close(expected, b.model_state_dict[name], rtol=0, atol=0)
+    for identifier, expected in a.optimizer_state_dict["state"].items():
+        for name, value in expected.items():
+            torch.testing.assert_close(
+                value, b.optimizer_state_dict["state"][identifier][name], rtol=0, atol=0)
+
+    serial_stage = tmp_path / "serial/rounds/round-000"
+    stage = tmp_path / "parallel/rounds/round-000"
+    ready = json.loads((stage / "prefetch_progress.json").read_text())
+    training = json.loads((stage / "training.json").read_text())
+    assert ready["status"] == "ready" and ready["workers"] == 4
+    assert len(ready["loader_worker_pids"]) == len(ready["train_worker_pids"]) == 4
+    assert ready["loaded_games"] == 2 and 0 < ready["arena_bytes"] <= serial_cfg.cache_bytes
+    assert training["prefetch"]["workers"] == 4
+    serial_updates = [
+        row for row in (json.loads(line) for line in (serial_stage / "training_metrics.jsonl").read_text().splitlines())
+        if row["event"] == "train_step"
+    ]
+    rows = [json.loads(line) for line in (stage / "training_metrics.jsonl").read_text().splitlines()]
+    updates = [row for row in rows if row["event"] == "train_step"]
+    assert len(updates) == len(serial_updates) == 6
+    assert [row["source_positions"]["policy_new"] for row in updates] == [2, 3, 2, 3, 2, 3]
+    assert [row["source_positions"] for row in updates] == [row["source_positions"] for row in serial_updates]
+    assert all(row["prefetch"]["workers"] == 4 for row in updates)
+
+
+def test_four_worker_prefetch_retains_cache_across_rounds_full_and_compact(tmp_path, monkeypatch):
+    serial_cfg = driver_case(tmp_path, monkeypatch, outcome_lambda=0.8)
+    template = {
+        "policy_a": {"kind": "greedy_checkpoint", "name": "candidate", "checkpoint": "generated"},
+        "policy_b": {"kind": "greedy_checkpoint", "name": "anchor", "checkpoint": serial_cfg.initial_checkpoint["path"]},
+        "pairs": 1, "seed_start": 1, "device": "cpu", "workers": 1,
+    }
+    serial_cfg = replace(
+        serial_cfg,
+        updates_per_round=4,
+        validation_steps=(0, 2, 4),
+        learner=replace(serial_cfg.learner, batch_size=5),
+        evaluation_anchor=serial_cfg.initial_checkpoint,
+        greedy_evaluation=template,
+        search_evaluation=template,
+        search_evaluation_every_rounds=1,
+    )
+    caches, eval_cache_bytes = [], []
+
+    class TrackedCache(CompactGameCache):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            caches.append(self)
+
+    monkeypatch.setattr(iteration, "CompactGameCache", TrackedCache)
+    monkeypatch.setattr(
+        iteration,
+        "panel",
+        lambda *args, **kwargs: (eval_cache_bytes.append(caches[-1].bytes), SimpleNamespace(summary={"passed": True}))[1],
+    )
+
+    serial = iteration.run(serial_cfg, tmp_path / "serial_2r", rounds=2)
+    ref = load_alphazero_checkpoint(serial["latest_checkpoint"]["path"])
+
+    # Measure one round's compact train payload so we can exercise both zero-copy
+    # full retention and compact partial retention cleanly.
+    full_cfg = replace(serial_cfg, training_workers=4, retained_cache_bytes=serial_cfg.cache_bytes)
+    eval_cache_bytes.clear()
+    full_root = tmp_path / "parallel_full"
+    full = iteration.run(full_cfg, full_root, rounds=2)
+    assert len(eval_cache_bytes) == 4 and all(0 < size <= full_cfg.retained_cache_bytes for size in eval_cache_bytes)
+    assert caches[-1].entries == caches[-1].bytes == 0
+    full_r0 = json.loads((full_root / "rounds/round-000/prefetch_progress.json").read_text())
+    full_r1 = json.loads((full_root / "rounds/round-001/prefetch_progress.json").read_text())
+    full_t1 = json.loads((full_root / "rounds/round-001/training.json").read_text())
+    assert full_r0["reused_games"] == 0 and full_r0["decoded_games"] == full_r0["loaded_games"] == 2
+    assert full_r1["reused_games"] == 1 and full_r1["decoded_games"] == 1 and full_r1["loaded_games"] == 2
+    assert full_t1["prefetch"]["reused_games"] == 1 and full_t1["prefetch"]["decoded_games"] == 1
+
+    compact_limit = full_r0["arena_bytes"] - 64
+    compact_cfg = replace(serial_cfg, training_workers=4, retained_cache_bytes=compact_limit)
+    eval_cache_bytes.clear()
+    compact_root = tmp_path / "parallel_compact"
+    compact = iteration.run(compact_cfg, compact_root, rounds=2)
+    assert len(eval_cache_bytes) == 4 and all(0 < size < full_r0["payload_bytes"] for size in eval_cache_bytes)
+    assert caches[-1].entries == caches[-1].bytes == 0
+    compact_r1 = json.loads((compact_root / "rounds/round-001/prefetch_progress.json").read_text())
+    assert compact_r1["reused_games"] == 1 and compact_r1["decoded_games"] == 1 and compact_r1["loaded_games"] == 2
+
+    for state in (full, compact):
+        actual = load_alphazero_checkpoint(state["latest_checkpoint"]["path"])
+        assert actual.sampling_rng_state == ref.sampling_rng_state
+        torch.testing.assert_close(actual.torch_cpu_rng_state, ref.torch_cpu_rng_state, rtol=0, atol=0)
+        for name, expected in ref.model_state_dict.items():
+            torch.testing.assert_close(expected, actual.model_state_dict[name], rtol=0, atol=0)
+        for identifier, expected in ref.optimizer_state_dict["state"].items():
+            for name, value in expected.items():
+                torch.testing.assert_close(
+                    value, actual.optimizer_state_dict["state"][identifier][name], rtol=0, atol=0)
 
 
 def test_round_plan_changes_after_collection_and_keeps_old_diagnostics(tmp_path, monkeypatch):
@@ -333,17 +483,17 @@ def test_driver_releases_training_arrays_before_evaluation_and_next_collection(t
     assert_released()
     final = load_alphazero_checkpoint(state["latest_checkpoint"]["path"])
 
-    # The previous cache-retaining behavior is an exact training reference.
-    retain = CompactGameCache.retain
-
-    def retain_warm(self, keys):
-        keys = tuple(keys)
-        return retain(self, keys) if keys else 0
-
-    monkeypatch.setattr(TrackedCache, "retain", retain_warm)
     monkeypatch.setattr(iteration, "generate", collect)
-    monkeypatch.setattr(iteration, "panel", lambda *args, **kwargs: SimpleNamespace(summary={"passed": True}))
-    reference = iteration.run(cfg, tmp_path / "warm", rounds=2)
+    warm_limits = []
+
+    def warm_panel(*args, **kwargs):
+        warm_limits.append(caches[-1].bytes)
+        return SimpleNamespace(summary={"passed": True})
+
+    monkeypatch.setattr(iteration, "panel", warm_panel)
+    warm = replace(cfg, retained_cache_bytes=cfg.cache_bytes // 2)
+    reference = iteration.run(warm, tmp_path / "warm", rounds=2)
+    assert len(warm_limits) == 4 and all(0 < size <= warm.retained_cache_bytes for size in warm_limits)
     other = load_alphazero_checkpoint(reference["latest_checkpoint"]["path"])
     assert final.sampling_rng_state == other.sampling_rng_state
     torch.testing.assert_close(final.torch_cpu_rng_state, other.torch_cpu_rng_state, rtol=0, atol=0)
@@ -567,7 +717,8 @@ def tuning_case(cfg):
         "pipeline_slots":1, "search_workers":12, "total_active_games":1000}
     old = replace(cfg, selfplay=replace(cfg.selfplay, execution=execution))
     updated = {**execution, "max_batch_size":768,
-        "batch_buckets":[*execution["batch_buckets"],768], "pipeline_slots":2}
+        "batch_buckets":[*execution["batch_buckets"],768], "pipeline_slots":2,
+        "search_workers":14}
     new = replace(old, selfplay=replace(old.selfplay, execution=updated))
     return old, new
 
@@ -586,9 +737,11 @@ def test_execution_update_resumes_legacy_round_then_uses_new_settings(tmp_path, 
     second = json.loads((root/'rounds/round-001/collection_config.json').read_text())
     assert first['config']['execution']['max_batch_size'] == 500
     assert first['config']['execution']['pipeline_slots'] == 1
+    assert first['config']['execution']['search_workers'] == 12
     assert first['requested_execution']['max_batch_size'] == 768
     assert second['config']['execution']['max_batch_size'] == 768
     assert second['config']['execution']['pipeline_slots'] == 2
+    assert second['config']['execution']['search_workers'] == 14
     assert (stage/'selfplay/manifest.json').read_bytes() == manifest_before
     assert (root/'config.json').read_bytes() == frozen_before
     final = load_alphazero_checkpoint(state['latest_checkpoint']['path'])
@@ -602,7 +755,7 @@ def test_execution_update_resumes_legacy_round_then_uses_new_settings(tmp_path, 
         for name, tensor in values.items():
             torch.testing.assert_close(tensor, other.optimizer_state_dict['state'][key][name], rtol=0, atol=0)
     invalid = replace(new, selfplay=replace(new.selfplay,
-        execution={**new.selfplay.execution, 'search_workers':13}))
+        execution={**new.selfplay.execution, 'candidate_buckets':[16,32]}))
     with pytest.raises(ValueError, match='identical frozen algorithm'):
         iteration.run(invalid, root, rounds=2)
 
@@ -626,6 +779,46 @@ def test_running_driver_reloads_tuning_at_next_round_boundary(tmp_path, monkeypa
     assert seen == [(500,1),(768,2)]
     revisions = sorted((root/'source').glob('*/config-iteration-*.json'))
     assert [json.loads(p.read_text())['selfplay']['execution']['max_batch_size'] for p in revisions] == [500,768]
+
+
+def test_switch_to_serial_releases_retained_arena_before_collection(tmp_path, monkeypatch):
+    from splendor.training_prefetch import RetainedArena
+
+    cfg = driver_case(tmp_path, monkeypatch, outcome_lambda=0.8)
+    cfg = replace(cfg, training_workers=1, retained_cache_bytes=cfg.cache_bytes)
+    config_path = tmp_path / "live.json"
+    config_path.write_text(json.dumps(cfg.to_dict()))
+    releases = []
+    closed_arenas = []
+    original_close = RetainedArena.close
+    original_emit = iteration._emit
+    original_generate = iteration.generate
+
+    def close(arena):
+        original_close(arena)
+        closed_arenas.append(arena.used_bytes)
+
+    def emit(event, **row):
+        if event == "training_cache_released":
+            releases.append(row)
+            if row["iteration"] == 1:
+                limit = row["retained_arena_bytes"] * 3 // 4
+                serial = replace(cfg, training_workers=0, retained_cache_bytes=limit)
+                config_path.write_text(json.dumps(serial.to_dict()))
+        original_emit(event, **row)
+
+    def generate(collection_config, *args, **kwargs):
+        if collection_config.round_index == cfg.last_round + 1:
+            assert closed_arenas == [releases[0]["retained_arena_bytes"]]
+        return original_generate(collection_config, *args, **kwargs)
+
+    monkeypatch.setattr(RetainedArena, "close", close)
+    monkeypatch.setattr(iteration, "_emit", emit)
+    monkeypatch.setattr(iteration, "generate", generate)
+    state = iteration.run(cfg, tmp_path / "output", rounds=2, config_path=config_path)
+    assert len(state["completed_rounds"]) == 2
+    assert releases[1]["retained_arena_bytes"] == 0
+    assert 0 < releases[1]["cache_bytes"] <= releases[1]["retained_cache_limit_bytes"]
 
 
 def test_collection_freeze_rejects_search_budget_changes(tmp_path):

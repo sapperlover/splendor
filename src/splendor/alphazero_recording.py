@@ -98,13 +98,15 @@ def source_identity(root: Path, destination: Path | None = None) -> dict[str, An
 def environment_identity() -> dict[str, Any]:
     command = ["nvidia-smi", "--query-gpu=name,uuid,driver_version,memory.total", "--format=csv,noheader,nounits"]
     gpu = subprocess.run(command, capture_output=True, text=True, check=False, timeout=10) if shutil.which("nvidia-smi") else None
+    execution_env_keys = {"PYTHONPATH", "CONDA_DEFAULT_ENV", "OPENBLAS_NUM_THREADS", "TORCHINDUCTOR_COMPILE_THREADS"}
     return {"python": sys.version, "executable": sys.executable, "torch": torch.__version__,
             "torch_cuda": torch.version.cuda, "cuda_available": torch.cuda.is_available(),
             "torch_threads": torch.get_num_threads(), "cpu_count": os.cpu_count(),
             "platform": platform.platform(), "cpu_model": next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("model name")), None),
             "meminfo": Path("/proc/meminfo").read_text(),
             "gpu": gpu.stdout.strip() if gpu and gpu.returncode == 0 else unavailable("nvidia-smi unavailable in this execution environment"),
-            "performance_environment": {k: v for k, v in os.environ.items() if k.startswith(("SPLENDOR_", "OMP_", "MKL_", "TORCH_", "CUDA_", "PYTORCH_")) or k in ("PYTHONPATH", "CONDA_DEFAULT_ENV")},
+            "performance_environment": {k: v for k, v in os.environ.items()
+                if k.startswith(("SPLENDOR_", "OMP_", "MKL_", "TORCH_", "CUDA_", "PYTORCH_")) or k in execution_env_keys},
             "compile_cache": {"path": os.environ.get("TORCHINDUCTOR_CACHE_DIR", "default /tmp/torchinductor_<user>"),
                               "warm_state": "unknown; compilation hit/miss counters in owner status are authoritative"}}
 

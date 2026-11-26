@@ -13,12 +13,12 @@ import resource
 import threading
 import time
 import traceback
-from collections import Counter, deque
+from collections import Counter
 from dataclasses import dataclass
 from multiprocessing.connection import wait
 from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Collection, Mapping
 
 import numpy as np
 import torch
@@ -27,7 +27,8 @@ from .native_policy import _default_catalog, _extension, _native_catalog
 from .opponent_pool import load_frozen_actor_critic_checkpoint
 from .search_inference import FrozenSearchInference, InferenceConfig
 from .selfplay_fast import (
-    FastSelfPlayConfig, _GameSession, _atomic_json, _cpu_seconds,
+    FastSelfPlayConfig, _GameSession, _TurnLimitReached, _atomic_json, _cpu_seconds,
+    _replace_truncated_game,
 )
 from .replay import to_primitive
 
@@ -136,7 +137,8 @@ def _worker(config: FastSelfPlayConfig, root: Path, worker_id: int, quota: int,
             slots: tuple[SlotNames, ...], tasks: Any, ready: Any, replies: Any,
             fingerprint: str, checkpoint_sha: str, parent_pid: int,
             start_event: Any = None, stop_event: Any = None,
-            session_factory: Callable = _GameSession, route_models: bool = False) -> None:
+            session_factory: Callable = _GameSession, route_models: bool = False,
+            retry_attempts: Mapping[int, int] | None = None) -> None:
     _watch_owner(parent_pid)
     initialization_started = time.perf_counter()
     torch.set_num_threads(1)
@@ -195,13 +197,22 @@ def _worker(config: FastSelfPlayConfig, root: Path, worker_id: int, quota: int,
             if game_id is None:
                 exhausted = True
                 break
-            active[game_id] = session_factory(config, game_id, evaluator, checkpoint_sha)
+            if retry_attempts is None:
+                active[game_id] = session_factory(config, game_id, evaluator, checkpoint_sha)
+            else:
+                active[game_id] = session_factory(config, game_id, evaluator, checkpoint_sha,
+                                                  seed_attempt=retry_attempts.get(game_id, 0))
         peak_active = max(peak_active, len(active))
         for game_id, session in tuple(active.items()):
             current_game_id = game_id
             if session.job is not None and session.job.done:
                 session.take_result()
-            session.ensure_job()
+            try:
+                session.ensure_job()
+            except _TurnLimitReached:
+                if retry_attempts is None:
+                    raise
+                active[game_id] = session = _replace_truncated_game(session, root, fingerprint)
             if session.finished:
                 summary = session.commit(root, fingerprint, checkpoint_sha)
                 completed.append(summary)
@@ -231,9 +242,17 @@ def _worker(config: FastSelfPlayConfig, root: Path, worker_id: int, quota: int,
                 jobs = [job for job in jobs if job.policy.model_version == model_key]
             job_set = set(jobs)
             kind_turn += 1
-            width = 1 if state_only else max(job.pending_width(False) for job in jobs)
-            if width > width_limit:
-                raise ValueError(f"candidate width {width} exceeds configured shared_candidate_width={width_limit}")
+            actual_width = 1 if state_only else max(job.pending_width(False) for job in jobs)
+            if actual_width > width_limit:
+                raise ValueError(
+                    f"candidate width {actual_width} exceeds configured "
+                    f"shared_candidate_width={width_limit}")
+            # Workers pad in native code while filling the slot. Aligning here
+            # makes every descriptor match an owner bucket, so owner gathering
+            # can copy each contiguous slot segment with one memcpy.
+            width = (actual_width if state_only else
+                     next((bucket for bucket in execution.candidate_buckets
+                           if actual_width <= bucket), width_limit))
             key = (slot_index, state_only, width)
             batch = buffers.get(key)
             if batch is None:
@@ -263,8 +282,8 @@ def _worker(config: FastSelfPlayConfig, root: Path, worker_id: int, quota: int,
                 return False
             roots = [job for job in used_jobs if job in roots]
             ids = batch.row_ids_array()
+            descriptor_widths[str(0 if state_only else width)] += rows
             if row_statistics:
-                descriptor_widths[str(0 if state_only else width)] += rows
                 indices = {stage: [] for stage in actual_widths}
                 for start, count, game_id in segments:
                     observation = active[game_id].job.request.observation
@@ -454,40 +473,17 @@ class _OutputSink:
         self.output = values
 
 
-def _gather(src: _Slot, src_width: int, dst: Any,
-            kind: str, src_offset: int, dst_offset: int, rows: int,
-            src_float_stride: int, src_mask_stride: int,
-            dst_float_stride: int, dst_mask_stride: int,
-            base_float: int, base_mask: int, action_dim: int) -> None:
-    sf = src.floats[:(src_offset + rows) * src_float_stride].reshape(src_offset + rows, src_float_stride)[src_offset:]
-    sm = src.masks[:(src_offset + rows) * src_mask_stride].reshape(src_offset + rows, src_mask_stride)[src_offset:]
-    df = dst.float_staging.reshape(-1, dst_float_stride)[dst_offset:dst_offset + rows]
-    dm = dst.mask_staging.reshape(-1, dst_mask_stride)[dst_offset:dst_offset + rows]
-    if src_float_stride == dst_float_stride and src_mask_stride == dst_mask_stride:
-        np.copyto(df, sf)
-        np.copyto(dm, sm, casting="unsafe")
-        return
-    np.copyto(df[:, :base_float], sf[:, :base_float])
-    np.copyto(dm[:, :base_mask], sm[:, :base_mask], casting="unsafe")
-    if kind == "policy":
-        count = src_width * action_dim
-        df[:, base_float + count:].fill(0)
-        dm[:, base_mask + src_width:].fill(0)
-        np.copyto(df[:, base_float:base_float + count], sf[:, base_float:base_float + count])
-        np.copyto(dm[:, base_mask:base_mask + src_width], sm[:, base_mask:base_mask + src_width], casting="unsafe")
-
-
-def _batch_group(desc: tuple, compiled_width: int) -> tuple[str, bool, Any]:
+def _batch_group(desc: tuple, compiled_width: int) -> tuple[str, Any, bool]:
     """Isolate models and keep wide eager requests out of compiled batches."""
-    return desc[4], desc[4] == "policy" and desc[5] > compiled_width, desc[6]
+    return desc[4], desc[6], desc[4] == "policy" and desc[5] > compiled_width
 
 
-def _batch_trigger(pending: deque, active_workers: set[int], blocked: dict,
+def _batch_trigger(pending: Collection[dict], active_workers: set[int], blocked: dict,
                    max_batch: int, compiled_width: int,
                    now: float, deadline: float) -> str | None:
     if not pending:
         return None
-    group = _batch_group(pending[0]["event"][1], compiled_width)
+    group = _batch_group(next(iter(pending))["event"][1], compiled_width)
     if sum(item["event"][1][3] - item["offset"] for item in pending
            if _batch_group(item["event"][1], compiled_width) == group) >= max_batch:
         return "full"
@@ -513,6 +509,7 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
             session_factory: Callable = _GameSession,
             model_evaluators: dict[str, Any] | None = None,
             completion_callback: Callable[[dict[str, Any]], None] | None = None,
+            retry_attempts: Mapping[int, int] | None = None,
             ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run bounded search sessions with one inference owner.
 
@@ -578,7 +575,7 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
                     target=_worker,
                     args=(config, root, worker_id, quotas[worker_id], slot_names[worker_id],
                           tasks, ready, replies[worker_id], fingerprint, checkpoint_sha, os.getpid(),
-                          start_event, stop_event, session_factory, model_evaluators is not None),
+                          start_event, stop_event, session_factory, model_evaluators is not None, retry_attempts),
                     name=f"native-search-{worker_id}",
                 )
                 process.start()
@@ -617,8 +614,11 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
         compile_warmup_seconds = (sum(item.warmup_native(execution.candidate_buckets)
                                      for item in evaluators.values())
                                   if benchmark_seconds is not None else 0.0)
-        transfers: dict[tuple[Any, int, str, int], tuple[Any, Any, dict[str, Any]]] = {}
-        pending: deque[dict[str, Any]] = deque()
+        transfers = {}
+        pending: dict[tuple[int, int, int], dict[str, Any]] = {}
+        native = _extension()
+        gather_rows = native.gather_packed_rows
+        copy_results = native.dispatch_packed_rows
         results: list[dict[str, Any]] = []
         active_workers = set(range(worker_count))
         online_workers: set[int] = set()
@@ -626,7 +626,9 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
         window_start = window_end = None
         owner_cpu_start = _cpu_seconds()
         owner_wait = owner_coalesce_wait = owner_gather = owner_dispatch = 0.0
-        peak_inflight = padding_positions = 0
+        peak_inflight = padding_positions = gather_widen_rows = 0
+        gather_contiguous_parts = gather_widen_parts = 0
+        gather_part_widths = Counter()
         batch_padding_positions = 0
         next_lane = batches_prepared_while_inflight = 0
         overlapped_gather_seconds = 0.0
@@ -647,7 +649,7 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
         def accept(event):
             nonlocal completed_count, all_assigned
             if event[0] == "batch":
-                pending.append({"event": event, "offset": 0, "completed": 0})
+                pending[event[1][:3]] = {"event": event, "offset": 0, "completed": 0}
             elif event[0] == "hello":
                 if event[2] != checkpoint_sha:
                     raise RuntimeError(f"search worker {event[1]} checkpoint identity mismatch")
@@ -679,7 +681,7 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
 
         def finish_batch(job):
             nonlocal owner_dispatch
-            parts, kind, bucket = job["parts"], job["kind"], job["bucket"]
+            parts, bucket = job["parts"], job["bucket"]
             used, waited, gather_elapsed = job["used"], job["waited"], job["gather_seconds"]
             handle, sink = job["handle"], job["sink"]
             finish_started = time.perf_counter()
@@ -688,26 +690,17 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
                 infer_elapsed = job["launch_seconds"] + time.perf_counter() - finish_started
                 output = sink.output
                 assert output is not None
-                finite = np.isfinite(output)
-                bad = np.flatnonzero(~finite if finite.ndim == 1 else ~finite.all(axis=1))
-                if len(bad):
-                    physical_row = int(bad[0])
-                    affected = next(part for part in parts
-                                    if part[5] <= physical_row < part[5] + part[6])
-                    raise ValueError(
-                        f"nonfinite pooled output worker={affected[1]} slot={affected[2]} "
-                        f"generation={affected[3]} row={affected[4] + physical_row - affected[5]}")
                 started_dispatch = time.perf_counter()
                 for entry, wid, slot_index, generation, src_offset, dst_offset, take, src_width in parts:
                     dest = created[wid * execution.shared_slots + slot_index].results
-                    if kind == "value":
-                        dest[src_offset:src_offset + take] = output[dst_offset:dst_offset + take]
-                    else:
-                        dest_view = dest[:micro * (src_width + 1)].reshape(micro, src_width + 1)
-                        dest_view[src_offset:src_offset + take, :src_width] = output[
-                            dst_offset:dst_offset + take, :src_width]
-                        dest_view[src_offset:src_offset + take, src_width] = output[
-                            dst_offset:dst_offset + take, bucket]
+                    bad = copy_results(output, dest, dst_offset, src_offset, take, bucket, src_width)
+                    if bad >= 0:
+                        raise ValueError(
+                            f"nonfinite pooled output worker={wid} slot={slot_index} "
+                            f"generation={generation} row={src_offset + bad - dst_offset}")
+                # Workers consume the shared slot only after a reply. All rows
+                # must pass validation before any slot in this batch is released.
+                for entry, wid, slot_index, generation, _, _, take, _ in parts:
                     entry["completed"] += take
                     if entry["completed"] == entry["event"][1][3]:
                         returned[wid, slot_index] = generation
@@ -756,7 +749,7 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
                     "remaining_games": len(missing) - completed_count,
                     "active_workers": len(active_workers), "blocked_workers": len(blocked),
                     "pending_slots": len(pending),
-                    "pending_rows": sum(i["event"][1][3] - i["offset"] for i in pending)})
+                    "pending_rows": sum(i["event"][1][3] - i["offset"] for i in pending.values())})
             if benchmark_seconds is not None and len(online_workers) == worker_count:
                 if warmup_deadline is None:
                     warmup_deadline = now + warmup_seconds
@@ -809,7 +802,7 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
                     break
             if not pending:
                 continue
-            reason = _batch_trigger(pending, active_workers, blocked, execution.max_batch_size,
+            reason = _batch_trigger(pending.values(), active_workers, blocked, execution.max_batch_size,
                                     execution.candidate_buckets[-1], time.perf_counter(), deadline)
             while reason is None:
                 if inflight is not None and inflight["handle"].done():
@@ -826,13 +819,11 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
                 waited += elapsed
                 if event is not None:
                     accept(event)
-                reason = _batch_trigger(pending, active_workers, blocked, execution.max_batch_size,
+                reason = _batch_trigger(pending.values(), active_workers, blocked, execution.max_batch_size,
                                         execution.candidate_buckets[-1], time.perf_counter(), deadline)
             if not pending:
                 continue
-            candidates = [entry for entry in pending if entry["event"][0] == "batch"]
-            if not candidates:
-                continue
+            candidates = tuple(pending.values())
             wait_reasons[reason] += 1
             batches_waited += int(waited > 0)
             kind = candidates[0]["event"][1][4]
@@ -849,7 +840,8 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
                 take = min(rows - entry["offset"], execution.max_batch_size - used)
                 if not take:
                     break
-                parts.append((entry, wid, slot_index, generation, entry["offset"], used, take, src_width))
+                parts.append((entry, wid, slot_index, generation, entry["offset"], used, take,
+                              src_width if kind == "policy" else 0))
                 used += take
                 if used == execution.max_batch_size:
                     break
@@ -866,35 +858,41 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
             key = (version, next_lane, kind, bucket)
             cached = transfers.get(key)
             if cached is None:
-                probe = _extension().NativeBatch(native_catalog, kind == "value", 1, bucket or 1)
+                probe = native.NativeBatch(native_catalog, kind == "value", 1, bucket or 1)
                 transfer = evaluators[version].new_native_transfer(
                     state_only=kind == "value", capacity=execution.max_batch_size,
                     width=bucket or 1, float_stride=probe.float_stride(),
                     mask_stride=probe.mask_stride())
                 layout = probe.packed()
-                cached = (probe, transfer, layout)
+                float_stride, mask_stride = probe.float_stride(), probe.mask_stride()
+                base_float, base_mask, action_dim = float_stride, mask_stride, 0
+                if bucket:
+                    base_float, candidate_elements = next(
+                        (offset, count) for name, offset, count, _ in layout["float_fields"]
+                        if name == "candidate_features")
+                    base_mask = next(offset for name, offset, _, _ in layout["mask_fields"]
+                                     if name == "candidate_mask")
+                    action_dim = candidate_elements // bucket
+                cached = (transfer, layout, float_stride, mask_stride, base_float, base_mask, action_dim)
                 transfers[key] = cached
-            probe, transfer, layout = cached
+            transfer, layout, float_stride, mask_stride, base_float, base_mask, action_dim = cached
             peak_inflight = max(peak_inflight, sum(
                 item["event"][1][3] - item["offset"] for item in candidates))
             started_gather = time.perf_counter()
-            float_fields = layout["float_fields"]
-            mask_fields = layout["mask_fields"]
-            base_float = next((field[1] for field in float_fields if field[0] == "candidate_features"),
-                              probe.float_stride())
-            base_mask = next((field[1] for field in mask_fields if field[0] == "candidate_mask"),
-                             probe.mask_stride())
-            action_dim = (next((field[2] // bucket for field in float_fields
-                                if field[0] == "candidate_features"), 0) if bucket else 0)
             for entry, wid, slot_index, generation, src_offset, dst_offset, take, src_width in parts:
                 src = created[wid * execution.shared_slots + slot_index]
-                src_float_stride = base_float + (src_width * action_dim if kind == "policy" else 0)
-                src_mask_stride = base_mask + (src_width if kind == "policy" else 0)
-                _gather(src, src_width, transfer, kind, src_offset, dst_offset, take,
-                        src_float_stride, src_mask_stride,
-                        probe.float_stride(), probe.mask_stride(),
-                        base_float, base_mask, action_dim)
-                padding_positions += take * max(0, bucket - src_width)
+                src_float_stride = base_float + src_width * action_dim
+                src_mask_stride = base_mask + src_width
+                gather_part_widths[f"{src_width}->{bucket}"] += 1
+                gather_rows(src.floats, src.masks, transfer.float_staging, transfer.mask_staging,
+                            src_offset, dst_offset, take, src_float_stride, src_mask_stride,
+                            float_stride, mask_stride)
+                if src_float_stride == float_stride and src_mask_stride == mask_stride:
+                    gather_contiguous_parts += 1
+                else:
+                    gather_widen_parts += 1
+                    gather_widen_rows += take
+                    padding_positions += take * (bucket - src_width)
             owner_gather += time.perf_counter() - started_gather
             gather_elapsed = time.perf_counter() - started_gather
             if inflight is not None:
@@ -907,16 +905,17 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
                 # one prefix in flight and its suffix staged in the other bank.
                 for entry, wid, slot_index, generation, src_offset, dst_offset, take, src_width in parts:
                     entry["offset"] += take
-                    pending.remove(entry)
+                    request = (wid, slot_index, generation)
+                    del pending[request]
                     if entry["offset"] < entry["event"][1][3]:
-                        pending.append(entry)
+                        pending[request] = entry
                 sink = _OutputSink(used, layout)
                 infer_started = time.perf_counter()
                 handle = (transfer.begin_value_only(sink) if kind == "value"
                           else transfer.begin_policy_value(sink))
                 if execution.batch_buckets:
                     batch_padding_positions += next(size for size in execution.batch_buckets if used <= size) - used
-                inflight = dict(parts=parts, kind=kind, bucket=bucket, used=used,
+                inflight = dict(parts=parts, bucket=bucket, used=used,
                                 waited=waited, gather_seconds=gather_elapsed,
                                 handle=handle, sink=sink, lane=next_lane,
                                 launch_seconds=time.perf_counter() - infer_started)
@@ -950,6 +949,10 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
             "owner_wait_input_seconds": owner_wait,
             "owner_wait_coalesce_seconds": owner_coalesce_wait,
             "owner_gather_seconds": owner_gather,
+            "owner_gather_contiguous_parts": gather_contiguous_parts,
+            "owner_gather_widen_parts": gather_widen_parts,
+            "owner_gather_widen_rows": gather_widen_rows,
+            "owner_gather_part_widths": dict(gather_part_widths),
             "owner_dispatch_seconds": owner_dispatch,
             "peak_ready_rows": peak_inflight, "padding_positions": padding_positions,
             "batch_padding_positions": batch_padding_positions,

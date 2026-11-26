@@ -237,7 +237,7 @@ def _run_offline(config, output, *, resume, max_steps_this_session, replay_cache
             progress=lambda row: print("共享训练缓存 " + json.dumps(row, ensure_ascii=False), flush=True))
         cleanup.callback(prefetch.close)
         write_json(output / "prefetch_progress.json", {"status": "ready", "workers": config.training_workers,
-            "worker_pids": [worker.pid for worker in prefetch.pool._pool],
+            "worker_pids": list(prefetch.train_worker_pids),
             "payload_bytes": index.cache.bytes, "arena_bytes": prefetch.used_bytes,
             "warmup_seconds": prefetch.warmup_seconds})
         index = copy.copy(index)

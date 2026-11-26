@@ -30,8 +30,8 @@ import numpy as np
 
 from .rng import DeterministicRng
 from .selfplay_data import (
-    DATA_SCHEMA, DATA_SCHEMA_V2, DATA_SCHEMA_V3, SelfPlaySample, load_game, validate_game_arrays,
-    _manifest_search_training,
+    DATA_SCHEMA, DATA_SCHEMA_V2, DATA_SCHEMA_V3, SelfPlaySample, VerifiedCollection,
+    _manifest_search_training, archive_stamp, load_game, validate_archives, validate_game_arrays,
 )
 
 INDEX_PROTOCOL = "alphazero-replay-index-v1"
@@ -140,6 +140,17 @@ class _GameCache:
                 removed += 1
         return removed
 
+    def trim_to(self, max_bytes: int) -> int:
+        """Evict least-recently used games until the live cache fits the limit."""
+        if max_bytes < 0:
+            raise ValueError("max_bytes must be nonnegative")
+        removed = 0
+        while self._bytes > max_bytes and self._entries:
+            _, entry = self._entries.popitem(last=False)
+            self._bytes -= entry[2]
+            removed += 1
+        return removed
+
     def sample(self, game: ReplayGame, decision_index: int) -> SelfPlaySample:
         key = game.key
         entry = self._entries.get(key)
@@ -231,7 +242,7 @@ def _read_game_metadata(path: Path) -> dict[str, Any]:
     return metadata
 
 
-def _scan_run(run: ReplayRun) -> tuple[list[ReplayGame], dict[str, Any]]:
+def _scan_run(run: ReplayRun, verified: VerifiedCollection | None):
     manifest = _read_manifest(run.root)
     config_key = "semantic_config" if manifest["protocol"] == "mcts-selfplay-v1" else "config"
     search = manifest[config_key]["search_config"]
@@ -242,9 +253,17 @@ def _scan_run(run: ReplayRun) -> tuple[list[ReplayGame], dict[str, Any]]:
     }
     if manifest["versions"]["data"] == DATA_SCHEMA_V3:
         verify["search_training"] = _manifest_search_training(manifest[config_key])
+    verified_dir = run.root.resolve() / "games" if verified is not None and verified.manifest == manifest else None
     games: list[ReplayGame] = []
+    checked = {}
     for path in sorted((run.root / "games").glob("game-*.npz")):
         game_id = int(path.stem.removeprefix("game-"))
+        evidence = verified.archives.get(verified_dir / path.name) if verified_dir is not None else None
+        if evidence is not None:
+            checked[path] = evidence.stamp
+            games.append(ReplayGame(run.round_index, run.run_id, game_id, evidence.split,
+                                    evidence.decision_count, evidence.policy_samples, path))
+            continue
         metadata = _read_game_metadata(path)
         if metadata.get("game_id") != game_id:
             raise ValueError(f"archived game id mismatch: {path}")
@@ -263,7 +282,7 @@ def _scan_run(run: ReplayRun) -> tuple[list[ReplayGame], dict[str, Any]]:
                 path=path,
             )
         )
-    return games, verify
+    return games, verify, checked
 
 
 def _load_index_state(path: Path | None) -> dict[tuple[int, int], dict[str, Any]]:
@@ -295,13 +314,10 @@ def _write_index_state(path: Path, entries: Sequence[Mapping[str, Any]]) -> None
     temporary.replace(path)
 
 
-def _verify_game(game: ReplayGame, verify: Mapping[str, Any], entry: Mapping[str, Any] | None) -> None:
-    """Full validation on first entry; an unchanged archive is trusted afterwards."""
-
-    stat = game.path.stat()
-    if entry is not None and entry.get("path") == str(game.path):
-        if entry.get("size") == stat.st_size and entry.get("mtime_ns") == stat.st_mtime_ns:
-            return
+def _verify_game(task) -> None:
+    game, verify, expected = task
+    if archive_stamp(game.path.stat()) != expected:
+        raise ValueError(f"replay archive changed before validation: {game.path}")
     arrays, metadata = load_game(game.path)
     validate_game_arrays(
         arrays,
@@ -313,6 +329,8 @@ def _verify_game(game: ReplayGame, verify: Mapping[str, Any], entry: Mapping[str
         split=game.split,
         search_training=verify.get("search_training"),
     )
+    if archive_stamp(game.path.stat()) != expected:
+        raise ValueError(f"replay archive changed during validation: {game.path}")
 
 
 class ReplayIndex:
@@ -398,6 +416,8 @@ def build_replay_index(
     cache_bytes: int = DEFAULT_CACHE_BYTES,
     state_path: Path | None = None,
     allowed_game_keys: set[tuple[int, int]] | None = None,
+    validation_workers: int = 1,
+    verified: VerifiedCollection | None = None,
 ) -> ReplayIndex:
     """Keep recent complete games, optionally restricted to a frozen selection.
 
@@ -411,8 +431,10 @@ def build_replay_index(
         raise ValueError("cache_bytes must be positive")
     candidates: list[ReplayGame] = []
     verify_by_key: dict[tuple[int, int], dict[str, Any]] = {}
+    checked = {}
     for run in runs:
-        games, verify = _scan_run(run)
+        games, verify, run_checked = _scan_run(run, verified)
+        checked.update(run_checked)
         for game in games:
             if allowed_game_keys is not None and game.key not in allowed_game_keys:
                 continue
@@ -421,16 +443,31 @@ def build_replay_index(
     candidates.sort(key=lambda game: game.key)
     active = candidates[-max_games:]
     state = _load_index_state(state_path)
+    tasks = []
+    stamps = {}
     for game in active:
-        _verify_game(game, verify_by_key[game.key], state.get(game.key))
+        stamp = archive_stamp(game.path.stat())
+        stamps[game.path] = stamp
+        verified_stamp = checked.get(game.path)
+        if verified_stamp is not None:
+            if stamp != verified_stamp:
+                raise ValueError(f"collection archive changed after validation: {game.path}")
+            continue
+        entry = state.get(game.key)
+        if (entry is not None and entry.get("path") == str(game.path)
+                and (entry.get("size"), entry.get("mtime_ns")) == (stamp.size, stamp.mtime_ns)):
+            continue
+        tasks.append((game, verify_by_key[game.key], stamp))
+    for _ in validate_archives(_verify_game, tasks, validation_workers):
+        pass
     if state_path is not None:
         entries: list[dict[str, Any]] = []
         for game in active:
-            stat = game.path.stat()
+            stamp = stamps[game.path]
             entry = dict(state.get(game.key, {}))
             entry.update(game.to_dict())
-            entry["size"] = stat.st_size
-            entry["mtime_ns"] = stat.st_mtime_ns
+            entry["size"] = stamp.size
+            entry["mtime_ns"] = stamp.mtime_ns
             entries.append(entry)
         _write_index_state(state_path, entries)
     return ReplayIndex(active, cache_bytes=cache_bytes, evicted_games=len(candidates) - len(active))
