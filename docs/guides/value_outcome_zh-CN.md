@@ -17,9 +17,9 @@
 
 前三轮各训练 10,000 步，第 3 轮已完成原 S1024N1（各总 1024）500 pair 面板。从第 4 轮起每轮训练 **4,000 步**，并在 4,000 步做轮末留出。每轮对原 R37 先跑零搜索 greedy **1,000 pair**，再跑配置 A 的 **1,000 pair S128N1**（各总 128），双方均用 FPU `r=0.3, c_puct=1.0`。旧高预算面板在第 3 轮结束。
 
-云端采集采用 W14、B 桶 `[64,128,256,500]`、C 桶 `[16,32,48,64]`。worker 先把实际叶宽补齐到最小 C 桶再写 shm。同宽槽段在 C++ 中连续复制到 pinned staging，混宽批中较窄的槽段逐行扩宽。轮末搜索采用云端配置 A，默认 W12、2000 活跃局上限、B500、1 ms 合批等待。启动器缺省用 4 个 Inductor 编译线程并在 `runtime/torchinductor_cache` 复用编译缓存，显式环境变量可覆盖。[云端评测参数](evaluation_zh-CN.md#云端采集与搜索执行参数)
+云端采集采用 W12、2,000 活跃局、B500、5 ms 合批等待、B 桶 `[64,128,256,500]`、候选桶 `[16,32,48,64]`。worker 将叶宽补齐到最小候选桶后写 shm，同宽槽段连续复制，混宽批中的窄槽段扩宽。轮末 greedy 用 CPU12，搜索用云端配置 A（W12、2,000 活跃局、B500、1 ms 等待）。轮内验证批大小为 `2048`，独立六轮留出保持自己的 batch 512。启动器默认用 4 个 Inductor 编译线程及 `runtime/torchinductor_cache`，显式环境变量可覆盖。[云端整卡配置](cloud_4090d_zh-CN.md)
 
-`search_workers`、`max_batch_size`、`batch_buckets` 和 `pipeline_slots` 属于采集执行参数，不进入算法身份；同一输出目录恢复时，已提交轮保持各自冻结清单，下一未提交轮读取新配置。训练 worker 数、校验 worker 数和轮间缓存限额同样可调整。可用 `--check` 只读核对当前 source 与已有 run 的轮计划；它不会采集、训练或改写 checkpoint。
+`search_workers`、`max_batch_size`、`batch_buckets` 和 `pipeline_slots` 属于采集执行参数，不进入算法身份；同一输出目录恢复时，已准备的采集和评测保持各自冻结配置，尚未准备的阶段读取新配置。训练 worker 数、预热解码 worker 数（`--loader-workers`）、校验 worker 数、验证批大小、greedy／搜索评测执行参数和轮间缓存限额同样属于执行参数，不改变算法身份。可用 `--check` 只读核对当前 source 与已有 run 的轮计划；它不会采集、训练或改写 checkpoint。
 
 从仓库根目录执行。更新 C++ 后先重编 native 扩展，构建依赖见 `pyproject.toml`。`--prepare` 冻结源码、扩展、牌池和配置，`--check` 只读核验恢复配置。省略 `--rounds` 持续执行，或用 `--rounds` 指定已提交轮数的绝对上限。
 
@@ -30,11 +30,11 @@ conda run --no-capture-output -n splendor env PYTHONPATH=src python scripts/run_
 conda run --no-capture-output -n splendor env PYTHONPATH=src python scripts/run_lambda_online_iteration_20261124.py
 ```
 
-当前执行发布位于 `runtime/lambda161924_fpu_p60k_iteration_20261124/source_cloud_gpu_defaults/`。原命令会复用已保存的采集、训练和完整评测 pair，继续尚未完成的局或 pair。历史冻结发布、`round_plan.json` 和已提交轮保留原身份。
+当前启动器发布到 `runtime/lambda161924_fpu_p60k_iteration_20261124/source_cloud_4090d_20261130/`。执行 `--check` 可验证目标机上的当前源码与已有轮计划，并查看实际解码 worker 数。历史 `source_cloud_panel_resume_20261127` 保留原配置。已准备的采集与轮末面板继续使用其冻结配置；尚未准备的阶段会读取新发布的执行设置。线上运行切换前先停掉同一输出目录的旧进程，再从最近已提交进度恢复。
 
 混合预算自迭代采集遇到 400 个玩家回合的工程上限时，记录失败轨迹并自动换一个开局种子补同一 `game_id`。重试种子按轮次、局号和尝试序号确定，沿用原教师、搜索配置、先手和数据划分。达到自然终局后才归档和计算 λ 标签。失败轨迹及补采种子写入 `selfplay/turn_limit_retries/game-NNNNNN.json`，恢复从已记录的下一次尝试继续。对旧版本已保存且可核对的超限现场，恢复直接补采。采集汇总用 `turn_limit_retries` 和 `turn_limit_recovered_games` 记录失败尝试次数和补齐局数。
 
-本分支默认 `training_workers=4` 且 `retained_cache_bytes=16 GiB`：训练局先由 4 个 spawn worker 并发解码并压缩到只读共享 arena，主进程按固定顺序抽样，由 4 个常驻 worker 并行整理 policy/value 批次并异步返回。共享 arena 以 `cache_bytes=16 GiB` 为容量、按完整活动 Train 池和解码压缩开销计；训练结束、进入评测之前，预取池终止，只读 arena 按 `retained_cache_bytes` 保留跨轮压缩局（当完整已用 arena 不超过限额时零拷贝保留；当 `0 < retained_cache_bytes < used_bytes` 时按限额压缩到紧凑 `memfd` 并立即释放旧 arena；为 `0` 时全部释放）。下一轮仅从内存拷贝保留的存活 Train 局到新 arena，关闭旧 arena 后再由 4 个 loader worker 增量解码新入池局。`prefetch_progress.json` 记录两类 worker PID、总局数、复用局数、增量解码局数、payload/arena 字节和预热秒数，每条训练指标记录实际 prefetch worker PID 与整理耗时。对比训练阶段墙钟时，应把预热 `warmup_seconds` 和 `training_seconds` 一并统计。内存较小的机器可用 `--retained-cache-mib 4096` 或 `--retained-cache-mib 0` 限制或关闭轮间保留，也可用 `--training-workers 0` 切回串行 LRU。全量 NPZ 校验仍使用 8 个进程。
+本分支默认 `training_workers=4` 且 `retained_cache_bytes=16 GiB`：训练局先由 loader 并发解码并压缩到只读共享 arena。当前云端预设显式使用 12 个 loader，可用 `--loader-workers` 覆盖。主进程按固定顺序抽样，由 4 个常驻 worker 并行整理 policy/value 批次并异步返回。共享 arena 以 `cache_bytes=16 GiB` 为容量、按完整活动 Train 池和解码压缩开销计；训练结束、进入评测之前，预取池终止，只读 arena 按 `retained_cache_bytes` 保留跨轮压缩局（当完整已用 arena 不超过限额时零拷贝保留；当 `0 < retained_cache_bytes < used_bytes` 时按限额压缩到紧凑 `memfd` 并立即释放旧 arena；为 `0` 时全部释放）。下一轮仅从内存拷贝保留的存活 Train 局到新 arena，关闭旧 arena 后再由 loader 增量解码新入池局。`prefetch_progress.json` 记录两类 worker PID、总局数、复用局数、增量解码局数、payload/arena 字节和预热秒数，每条训练指标记录实际 prefetch worker PID 与整理耗时。对比训练阶段墙钟时，应把预热 `warmup_seconds` 和 `training_seconds` 一并统计。内存较小的机器可用 `--retained-cache-mib 4096` 或 `--retained-cache-mib 0` 限制或关闭轮间保留，也可用 `--training-workers 0` 切回串行 LRU。全量 NPZ 校验仍使用 8 个进程。
 
 解码和批次预取 worker 各使用独立进程连接。worker 异常退出时，主进程报告阶段和 PID，回收子进程与共享映射后退出。使用原命令从最近已提交的 checkpoint 恢复。持续运行时切到串行 LRU 或关闭保留，下一轮采集开始前释放旧共享 arena，串行训练按需重新加载。
 

@@ -21,7 +21,10 @@ _CARD_GOLD = CARD_FEATURE_NAMES.index("gold_uncovered_deficit_scaled")
 _CARD_MARKET_SOURCE = CARD_FEATURE_NAMES.index("source_market")
 
 
-def market_purchase_relations(cards: Tensor, mask: Tensor, opponent: Tensor) -> Tensor:
+def market_purchase_relations(
+    cards: Tensor, mask: Tensor, opponent: Tensor, token_scales: Tensor | None = None,
+    gold_scale: Tensor | None = None,
+) -> Tensor:
     """Eight current-actor-relative signals for market and public reserved cards.
 
     Existing card features already contain self deficits and post-gold gap. Totals
@@ -33,9 +36,13 @@ def market_purchase_relations(cards: Tensor, mask: Tensor, opponent: Tensor) -> 
     # Recover public integer counts before thresholding: normalized float32
     # arithmetic can otherwise turn exact affordability into a tiny positive gap.
     costs = (cards[..., _CARD_COST:_CARD_COST + 5] * SCALES.card_cost).round()
-    tokens = (opponent[:, :5] * opponent.new_tensor(SCALES.token_by_color[:5])).round()
+    if token_scales is None:
+        token_scales = opponent.new_tensor(SCALES.token_by_color[:5])
+    if gold_scale is None:
+        gold_scale = opponent.new_tensor(SCALES.token_by_color[5])
+    tokens = (opponent[:, :5] * token_scales).round()
     bonuses = (opponent[:, 6:11] * SCALES.player_bonus).round()
-    gold = (opponent[:, 5] * SCALES.token_by_color[5]).round()
+    gold = (opponent[:, 5] * gold_scale).round()
     deficit = (costs - bonuses[:, None, :] - tokens[:, None, :]).clamp_min(0)
     uncovered = (deficit.sum(-1) - gold[:, None]).clamp_min(0)
     relations = torch.cat((deficit / SCALES.card_cost,
@@ -154,11 +161,13 @@ class EntityAttention(ActorCritic):
                     if name.startswith("self_") and name != "self_is_first_player")
         other = tuple(i for i, name in enumerate(GLOBAL_FEATURE_NAMES) if name.startswith("opponent_")
                       and name != "opponent_completed_turns_scaled")
-        self.self_indices = own
-        self.opponent_indices = other
-        self.context_indices = tuple(i for i in range(FEATURE_SCHEMA.global_dim) if i not in own + other)
+        self.register_buffer("self_indices", torch.tensor(own, dtype=torch.long), persistent=False)
+        self.register_buffer("opponent_indices", torch.tensor(other, dtype=torch.long), persistent=False)
+        self.register_buffer("context_indices", torch.tensor(
+            tuple(i for i in range(FEATURE_SCHEMA.global_dim) if i not in own + other),
+            dtype=torch.long), persistent=False)
         assert len(own) == len(other) == 14
-        self.context_encoder = nn.Linear(len(self.context_indices), hidden)
+        self.context_encoder = nn.Linear(self.context_indices.numel(), hidden)
         self.player_encoder = nn.Linear(14, hidden)
         self.card_encoder = nn.Linear(FEATURE_SCHEMA.card_dim, hidden)
         self.noble_encoder = nn.Linear(FEATURE_SCHEMA.noble_dim, hidden)
@@ -174,9 +183,30 @@ class EntityAttention(ActorCritic):
         self.critic = _value_head(hidden, self.config.value_readout)
         if self.config.market_relations:
             self.market_relation_encoder = nn.Linear(len(MARKET_RELATION_FEATURE_NAMES), hidden, bias=False)
+        self.register_buffer("market_token_scales", torch.tensor(
+            SCALES.token_by_color[:5], dtype=torch.float32), persistent=False)
+        self.register_buffer("market_gold_scale", torch.tensor(
+            SCALES.token_by_color[5], dtype=torch.float32), persistent=False)
+        role_specs = ((0, 0, 0), (1, 1, 0), (1, 2, 0), (2, 0, 1), (2, 0, 2),
+                      (2, 0, 3), (3, 1, 0), (3, 2, 0), (4, 0, 0), (5, 1, 0))
+        self.register_buffer("_role_types", torch.tensor(
+            [kind for kind, _owner, _tier in role_specs], dtype=torch.long), persistent=False)
+        self.register_buffer("_role_owners", torch.tensor(
+            [owner for _kind, owner, _tier in role_specs], dtype=torch.long), persistent=False)
+        self.register_buffer("_role_tiers", torch.tensor(
+            [tier for _kind, _owner, tier in role_specs], dtype=torch.long), persistent=False)
+        card_roles = tuple(
+            role for role, width in enumerate((FEATURE_SCHEMA.market_capacity,) * 3
+                                              + (FEATURE_SCHEMA.reserved_capacity,) * 2, 3)
+            for _ in range(width)
+        ) + (9,)
+        self.register_buffer("_card_roles", torch.tensor(card_roles, dtype=torch.long), persistent=False)
+        self.register_buffer("_base_valid", torch.ones(3, dtype=torch.bool), persistent=False)
 
-    def _role(self, kind: int, owner: int = 0, tier: int = 0) -> Tensor:
-        return self.type_embedding.weight[kind] + self.owner_embedding.weight[owner] + self.tier_embedding.weight[tier]
+    def _role_weights(self) -> Tensor:
+        return (self.type_embedding.weight[self._role_types]
+                + self.owner_embedding.weight[self._role_owners]
+                + self.tier_embedding.weight[self._role_tiers])
 
     def shared_encoder_parameters(self):
         """State encoder only; exclude action queries and all prediction heads."""
@@ -188,34 +218,46 @@ class EntityAttention(ActorCritic):
 
     def encode_state(self, batch: TorchDecisionBatch | TorchStateBatch) -> tuple[Tensor, Tensor]:
         global_features = batch.global_features
-        tokens = [
-            (self.context_encoder(global_features[:, self.context_indices]) + self._role(0)).unsqueeze(1),
-            (self.player_encoder(global_features[:, self.self_indices]) + self._role(1, 1)).unsqueeze(1),
-            (self.player_encoder(global_features[:, self.opponent_indices]) + self._role(1, 2)).unsqueeze(1),
-        ]
-        masks = [torch.ones((global_features.shape[0], 3), dtype=torch.bool, device=global_features.device)]
-        for features, mask, kind, owner, tier in (
-            (batch.market_t1, batch.market_t1_mask, 2, 0, 1),
-            (batch.market_t2, batch.market_t2_mask, 2, 0, 2),
-            (batch.market_t3, batch.market_t3_mask, 2, 0, 3),
-            (batch.self_reserved, batch.self_reserved_mask, 3, 1, 0),
-            (batch.opponent_reserved, batch.opponent_reserved_mask, 3, 2, 0),
-            (batch.nobles, batch.nobles_mask, 4, 0, 0),
-            (batch.pending_card.unsqueeze(1), batch.pending_card_mask.unsqueeze(1), 5, 1, 0),
-        ):
-            encoder = self.noble_encoder if kind == 4 else self.card_encoder
-            encoded = encoder(torch.where(mask.unsqueeze(-1), features, 0)) + self._role(kind, owner, tier)
-            if kind in (2, 3) and self.config.market_relations:
-                # Public market reservations use the same relation projection.
-                # Self-known deck reservations retain their original private
-                # features, without this additional public-card channel.
-                public_mask = mask & (features[..., _CARD_MARKET_SOURCE] > 0.5)
-                relations = market_purchase_relations(features, public_mask, global_features[:, self.opponent_indices])
-                encoded = encoded + self.market_relation_encoder(relations)
-            tokens.append(torch.where(mask.unsqueeze(-1), encoded, 0))
-            masks.append(mask)
-        valid = torch.cat(masks, dim=1)
-        entities = torch.cat(tokens, dim=1)
+        batch_size = global_features.shape[0]
+        opponent_features = global_features[:, self.opponent_indices]
+        players = self.player_encoder(torch.cat((
+            global_features[:, self.self_indices], opponent_features), dim=0)).split(batch_size)
+        roles = self._role_weights()
+        base = torch.cat((
+            self.context_encoder(global_features[:, self.context_indices]).unsqueeze(1),
+            players[0].unsqueeze(1), players[1].unsqueeze(1)), dim=1) + roles[:3].unsqueeze(0)
+
+        card_sets = (
+            (batch.market_t1, batch.market_t1_mask),
+            (batch.market_t2, batch.market_t2_mask),
+            (batch.market_t3, batch.market_t3_mask),
+            (batch.self_reserved, batch.self_reserved_mask),
+            (batch.opponent_reserved, batch.opponent_reserved_mask),
+            (batch.pending_card.unsqueeze(1), batch.pending_card_mask.unsqueeze(1)),
+        )
+        card_features = torch.cat(tuple(features for features, _mask in card_sets), dim=1)
+        card_mask = torch.cat(tuple(mask for _features, mask in card_sets), dim=1)
+        encoded_cards = (self.card_encoder(torch.where(card_mask.unsqueeze(-1), card_features, 0))
+                         + roles[self._card_roles])
+        if self.config.market_relations:
+            # Public market reservations use the same relation projection.
+            # Self-known deck reservations retain their original private
+            # features, without this additional public-card channel.
+            public_mask = card_mask[:, :-1] & (card_features[:, :-1, _CARD_MARKET_SOURCE] > 0.5)
+            relations = market_purchase_relations(
+                card_features[:, :-1], public_mask, opponent_features,
+                self.market_token_scales, self.market_gold_scale)
+            encoded_cards = torch.cat((
+                encoded_cards[:, :-1] + self.market_relation_encoder(relations),
+                encoded_cards[:, -1:]), dim=1)
+        encoded_cards = torch.where(card_mask.unsqueeze(-1), encoded_cards, 0)
+
+        noble_valid = batch.nobles_mask
+        encoded_nobles = (self.noble_encoder(torch.where(noble_valid.unsqueeze(-1), batch.nobles, 0))
+                          + roles[8])
+        encoded_nobles = torch.where(noble_valid.unsqueeze(-1), encoded_nobles, 0)
+        valid = torch.cat((self._base_valid.expand(batch_size, -1), card_mask[:, :-1], noble_valid, card_mask[:, -1:]), dim=1)
+        entities = torch.cat((base, encoded_cards[:, :-1], encoded_nobles, encoded_cards[:, -1:]), dim=1)
         for block in self.blocks:
             entities = block(entities, valid)
         return entities, valid

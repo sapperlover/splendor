@@ -625,6 +625,28 @@ class EvaluationGameStore:
     def clear_cache(self) -> None:
         self._cache.clear()
 
+    def _read_pair_file(self, path: Path) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        if not path.is_file():
+            return records
+        for raw_line in path.read_bytes().splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                line = raw_line.decode("utf-8")
+                records.append(json.loads(line))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                # A hard stop can leave only the final JSONL line partial.
+                break
+        return records
+
+    def pair_games(
+        self, pair_id: int, index: int = 0, block: int = 0
+    ) -> list[dict[str, Any]]:
+        return self._read_pair_file(
+            self._record_dir(index, block) / f"pair-{pair_id:07d}.jsonl"
+        )
+
     def games(
         self, index: int = 0, block: int = 0
     ) -> dict[int, list[dict[str, Any]]]:
@@ -640,17 +662,7 @@ class EvaluationGameStore:
                     pair_id = int(path.stem.split("-")[1])
                 except (IndexError, ValueError):  # pragma: no cover - defensive
                     continue
-                records: list[dict[str, Any]] = []
-                for raw_line in path.read_bytes().splitlines():
-                    if not raw_line.strip():
-                        continue
-                    try:
-                        line = raw_line.decode("utf-8")
-                        records.append(json.loads(line))
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        # A hard stop can leave only the final JSONL line partial.
-                        break
-                games[pair_id] = records
+                games[pair_id] = self._read_pair_file(path)
         self._cache[key] = games
         return games
 
@@ -871,7 +883,7 @@ def _game_log_record(
 
 
 def _append_game_log(task: _ParallelPairTask, record: dict[str, object]) -> None:
-    """Durably record one finished game so a stop never loses played games."""
+    """Record one finished game under flock so a stop never loses played games."""
 
     if task.game_log_dir is None:
         return
@@ -884,7 +896,6 @@ def _append_game_log(task: _ParallelPairTask, record: dict[str, object]) -> None
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         handle.write(line + "\n")
         handle.flush()
-        os.fsync(handle.fileno())
 
 
 def _run_parallel_pair(task: _ParallelPairTask) -> ParallelPairResult:
@@ -1358,7 +1369,7 @@ def run_fixed_evaluation(
     allow_legacy_resume: bool = False,
     require_scored_pairs: bool = False,
     progress_every: int = 1,
-    summary_every: int = 25,
+    summary_every: int = 200,
     progress_callback: Callable[[int, int], None] | None = None,
     pair_callback: Callable[[ParallelPairResult], None] | None = None,
 ) -> FixedEvaluationRun:
@@ -1444,6 +1455,9 @@ def run_fixed_evaluation(
                 store.discard_pair(0, 0, pair_id, archive_dir=retry_archive)
         store.invalidate()
         complete = store.complete_pairs(require_scored=require_scored_pairs)
+        records_by_pair: dict[int, list[dict[str, Any]]] = {
+            pair_id: list(game_records) for pair_id, game_records in complete.items()
+        }
         missing_ids = tuple(pair_id for pair_id in selected_ids if pair_id not in complete)
         existing_count = len(complete)
         previous_summary = (json.loads(output_path.read_text()) if resume and output_path.exists() else {})
@@ -1451,9 +1465,12 @@ def run_fixed_evaluation(
         pair_callbacks = 0
         execution_stats = {}
 
-        def save_summary() -> dict[str, Any]:
-            store.invalidate()
-            records = store.games()
+        def save_summary(*, refresh_from_disk: bool = False) -> dict[str, Any]:
+            if refresh_from_disk:
+                store.invalidate()
+                records = store.games()
+            else:
+                records = records_by_pair
             summary = _evaluation_summary_from_records(
                 config,
                 records,
@@ -1478,6 +1495,9 @@ def run_fixed_evaluation(
 
             def on_pair(pair_result: ParallelPairResult) -> None:
                 nonlocal pair_callbacks, summary
+                pair_id = pair_result.matches[0].pair_id
+                if pair_id is not None:
+                    records_by_pair[pair_id] = store.pair_games(pair_id)
                 if pair_callback is not None:
                     pair_callback(pair_result)
                 pair_callbacks += 1
@@ -1521,7 +1541,7 @@ def run_fixed_evaluation(
             except KeyboardInterrupt:
                 # Per-game JSONL is authoritative; refresh the summary from
                 # every complete line before returning control to the CLI.
-                save_summary()
+                save_summary(refresh_from_disk=True)
                 raise
 
         store.invalidate()
@@ -1578,7 +1598,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     summary_every = int(
         args.summary_every
         if args.summary_every is not None
-        else raw.get("summary_every", 25)
+        else raw.get("summary_every", 200)
     )
 
     def progress(completed: int, total: int) -> None:

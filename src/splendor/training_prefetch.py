@@ -24,7 +24,8 @@ import numpy as np
 from .compact_game_cache import DictionaryArray, compact
 from .continuation_auxiliary import ContinuationAuxiliaryConfig, continuation_targets, game_continuation_targets
 from .rng import DeterministicRng
-from .selfplay_data import SelfPlaySample, collate_selfplay_samples, load_game
+from .selfplay_data import (SelfPlaySample, collate_selfplay_samples,
+                            collate_value_samples, load_game)
 from .progress_auxiliary import game_progress_targets, progress_targets
 from .value_auxiliary import auxiliary_targets
 
@@ -89,9 +90,11 @@ def _array_view(spec):
     return array
 
 
-def _sample(specification, decision_index):
-    entry = _worker_entries.get(specification)
+def _sample(key, specification, decision_index):
+    entry = _worker_entries.get(key)
     if entry is None:
+        if specification is None:
+            raise RuntimeError("prefetch worker lost an uncached game specification")
         specs, metadata = pickle.loads(specification)
         arrays = {}
         for name, spec in specs.items():
@@ -103,11 +106,11 @@ def _sample(specification, decision_index):
                 value = _array_view(spec[1])
             arrays[name] = value
         entry = arrays, metadata
-        _worker_entries[specification] = entry
+        _worker_entries[key] = entry
         if len(_worker_entries) > 1024:
             _worker_entries.popitem(last=False)
     else:
-        _worker_entries.move_to_end(specification)
+        _worker_entries.move_to_end(key)
     return SelfPlaySample(*entry, decision_index)
 
 
@@ -117,7 +120,7 @@ def _prepare_batch(job):
     policy_samples = [_sample(*spec) for spec in policy_specs]
     value_samples = None if value_specs is None else [_sample(*spec) for spec in value_specs]
     policy = collate_selfplay_samples(policy_samples)
-    value = None if value_samples is None else collate_selfplay_samples(value_samples)
+    value = None if value_samples is None else collate_value_samples(value_samples)
     labels = None
     if _worker_auxiliary is not None:
         labels = continuation_targets(value_samples, _worker_auxiliary)
@@ -183,12 +186,14 @@ class _OrderedWorkerPool:
         except BaseException:
             self.close(abort=True)
             raise
-        self._turn = cycle(self._channels)
+        self._turn = cycle(enumerate(self._channels))
         self.pids = tuple(process.pid for process, _ in self._channels)
 
-    def submit(self, job):
+    def submit(self, job, *, prepare=None):
         # Both callers consume in submission order and keep at most one job per pipe.
-        process, connection = next(self._turn)
+        index, (process, connection) = next(self._turn)
+        if prepare is not None:
+            job = prepare(index)
         return self._transport.submit(_exchange, process, connection, job)
 
     def map_chunks(self, jobs, chunksize):
@@ -289,12 +294,16 @@ class SharedReadonlyPrefetch:
         value_auxiliary=None,
         reuse_cached: bool = False,
         retained_arena: RetainedArena | None = None,
+        loader_workers: int | None = None,
     ):
         if workers <= 0:
             raise ValueError("shared prefetch requires positive workers")
+        if loader_workers is not None and (type(loader_workers) is not int or loader_workers <= 0):
+            raise ValueError("loader_workers must be a positive integer")
         if not reuse_cached and retained_arena is not None:
             raise ValueError("retained_arena requires reuse_cached=True")
         self.cache, self.drawer, self.workers = index.cache, drawer, workers
+        self.loader_workers = workers if loader_workers is None else loader_workers
         self.auxiliary = self.cache.continuation_auxiliary
         self.progress_targets = self.cache.progress_targets
         self.descriptor = None
@@ -303,6 +312,10 @@ class SharedReadonlyPrefetch:
         self.specifications = {}
         self.pending = deque()
         self.pool = None
+        self.sent_specifications = []
+        self.spec_bytes_sent = 0
+        self.specs_sent = 0
+        self.spec_cache_hits = 0
         self.loader_worker_pids: tuple[int, ...] = ()
         self.train_worker_pids: tuple[int, ...] = ()
         self.reused_games = 0
@@ -350,8 +363,9 @@ class SharedReadonlyPrefetch:
                 retained_arena.close()
                 retained_arena = None
             if missing:
-                chunksize = min(32, max(1, len(missing) // (workers * 4)))
-                with _OrderedWorkerPool(workers, _load_chunk, name="replay-loader") as loaders:
+                load_pool_size = self.loader_workers
+                chunksize = min(32, max(1, len(missing) // (load_pool_size * 4)))
+                with _OrderedWorkerPool(load_pool_size, _load_chunk, name="replay-loader") as loaders:
                     self.loader_worker_pids = loaders.pids
                     jobs = ((game, self.auxiliary, self.progress_targets) for game in missing)
                     for loaded in loaders.map_chunks(jobs, chunksize):
@@ -367,6 +381,7 @@ class SharedReadonlyPrefetch:
             self.pool = _OrderedWorkerPool(workers, _prepare_batch, name="training-prefetch",
                 initializer=_worker_init,
                 initargs=(arena_path, self.cache.max_bytes, self.auxiliary, self.progress_targets, value_auxiliary))
+            self.sent_specifications = [OrderedDict() for _ in range(workers)]
             self.train_worker_pids = self.pool.pids
         except BaseException:
             entry = None
@@ -407,13 +422,35 @@ class SharedReadonlyPrefetch:
         for _ in range(min(self.workers, steps)):
             self._submit()
 
+    def _sample_specs(self, worker, samples):
+        cache = self.sent_specifications[worker]
+        result = []
+        for sample in samples:
+            key = (int(sample.metadata["round_index"]), int(sample.metadata["game_id"]))
+            cached = cache.get(key)
+            if cached is None:
+                cached = self.specifications[key]
+                cache[key] = cached
+                self.spec_bytes_sent += len(cached)
+                self.specs_sent += 1
+                if len(cache) > 1024:
+                    cache.popitem(last=False)
+                specification = cached
+            else:
+                cache.move_to_end(key)
+                self.spec_cache_hits += 1
+                specification = None
+            result.append((key, specification, sample.index))
+        return result
+
     def _submit(self):
         drawn = self.drawer(self.rng)
-        def specs(samples):
-            return [(self.specifications[(int(s.metadata["round_index"]), int(s.metadata["game_id"]))], s.index)
-                    for s in samples]
-        task = self.pool.submit((specs(drawn.samples),
-            None if drawn.value_samples is None else specs(drawn.value_samples)))
+
+        def prepare(worker):
+            return (self._sample_specs(worker, drawn.samples),
+                    None if drawn.value_samples is None else self._sample_specs(worker, drawn.value_samples))
+
+        task = self.pool.submit(None, prepare=prepare)
         self.pending.append((drawn, self.rng.snapshot(), task))
         self.remaining -= 1
 

@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .actor_critic import build_actor_critic
+from .actor_critic import build_actor_critic, copy_to_device
 from .alphazero_checkpoint import load_alphazero_checkpoint
 from .alphazero_recording import append_json, read_json, sha256, source_identity, write_json
 from .alphazero_train import (_cpu_scalar_sums, _torch_batch, alphazero_loss_sums,
@@ -34,7 +34,7 @@ from .offline_mixed_budget import MixedBudgetOfflineConfig, make_batch_drawer, p
 from .offline_objectives import digest
 from .rng import DeterministicRng
 from .selfplay_data import STATE_FIELDS, collate_selfplay_samples
-from .training_prefetch import SharedReadonlyPrefetch
+from .training_prefetch import SharedReadonlyPrefetch, _OrderedWorkerPool
 from .value_outcome import (OutcomeLearner, archived_search_lambda_targets, scalar_lambda_targets,
                             terminal_one_hot, vector_lambda_targets)
 
@@ -127,7 +127,8 @@ def initialize(config, identity, steps):
     if config.outcome_objective.startswith('wdl_'):
         model['architecture'] = 'entity_attention_wdl_v1'
     learner = OutcomeLearner(build_actor_critic(model), config.learner,
-                             sampling_rng=DeterministicRng(config.sampling_seed))
+                             sampling_rng=DeterministicRng(config.sampling_seed),
+                             compile_training=config.compile_training)
     learner.replay_identity, learner.round_steps_target = identity, steps
     learner.parent_checkpoint = dict(kind='random_initialization', seed=config.initialization_seed,
                                      model_config=asdict(learner.model.config), optimizer='fresh AdamW')
@@ -136,44 +137,60 @@ def initialize(config, identity, steps):
 
 def evaluate(learner, index):
     """All groups use the same true-terminal MSE/KL; WDL adds NLL/Brier/ECE."""
-    totals = Counter(); bins = np.zeros((10, 3), dtype=np.float64)
+    totals = Counter()
+    gpu_sums: dict[str, torch.Tensor] = {}
+    gpu_bins = None
     was_training = learner.model.training
     learner.model.eval()
 
+    def accumulate_gpu(values):
+        for key, tensor in values.items():
+            detached = tensor.detach().to(dtype=torch.float64)
+            if key in gpu_sums:
+                gpu_sums[key] += detached
+            else:
+                gpu_sums[key] = detached.clone()
+
     def flush(samples):
+        nonlocal gpu_bins
         batch = collate_selfplay_samples(samples); t = _torch_batch(batch, learner.device)
         with torch.inference_mode():
             extra = {}
             if learner.model.config.architecture == 'entity_attention_wdl_v1':
                 logits, values, wdl = learner.model.forward_with_wdl(batch.decisions)
-                target = torch.as_tensor(terminal_one_hot(batch.value_targets), device=learner.device)
+                target = copy_to_device(terminal_one_hot(batch.value_targets), learner.device)
                 prob = wdl.softmax(-1); weight = t['value_weights']
                 extra = dict(wdl_nll_sum=(-(target*wdl.log_softmax(-1)).sum(-1)*weight).sum(),
                              wdl_brier_sum=((prob-target).square().sum(-1)*weight).sum())
                 confidence, chosen = prob.max(-1)
                 ids = (confidence*10).long().clamp_max(9)
-                counts = torch.zeros((10,3), dtype=torch.float64, device=learner.device)
-                counts[:,0].scatter_add_(0, ids, weight.double())
-                counts[:,1].scatter_add_(0, ids, (confidence*weight).double())
-                counts[:,2].scatter_add_(0, ids, ((chosen==target.argmax(-1))*weight).double())
-                bins[:] += counts.cpu().numpy()
+                if gpu_bins is None:
+                    gpu_bins = torch.zeros((10, 3), dtype=torch.float64, device=learner.device)
+                gpu_bins[:, 0].scatter_add_(0, ids, weight.double())
+                gpu_bins[:, 1].scatter_add_(0, ids, (confidence*weight).double())
+                gpu_bins[:, 2].scatter_add_(0, ids, ((chosen==target.argmax(-1))*weight).double())
             else:
                 logits, values = learner.model(batch.decisions)
             terms = alphazero_loss_sums(logits, values, **t)
-            sums = {k:getattr(terms,k) for k in ('policy_ce_sum','policy_weight_sum','value_sq_sum',
-                                                'value_weight_sum','entropy_sum')}
-            totals.update(_cpu_scalar_sums(sums | extra))
+            sums = {k: getattr(terms, k) for k in ('policy_ce_sum', 'policy_weight_sum', 'value_sq_sum',
+                                                   'value_weight_sum', 'entropy_sum')}
+            accumulate_gpu(sums | extra)
         totals.update(label_statistics(batch)); totals['positions'] += len(samples)
 
     pending = []
+    bins = np.zeros((10, 3), dtype=np.float64)
     try:
         for game in index.split_games('validation'):
             for i in range(game.decision_count):
                 pending.append(index.cache.sample(game, i))
                 if len(pending) == learner.config.validation_batch_size:
-                    flush(pending); pending=[]
+                    flush(pending); pending = []
         if pending:
             flush(pending)
+        if gpu_sums:
+            totals.update(_cpu_scalar_sums(gpu_sums))
+        if gpu_bins is not None:
+            bins[:] = gpu_bins.cpu().numpy()
     finally:
         learner.model.train(was_training)
     metrics = dict(totals) | metric_ratios(totals)
@@ -183,6 +200,37 @@ def evaluate(learner, index):
                        wdl_ece=float(np.abs(bins[:,1]-bins[:,2]).sum()/n),
                        wdl_calibration_bins=bins.tolist())
     return metrics
+
+
+_ARCHIVE_LAMBDA_FIELDS = (
+    'global_features', 'player_id', 'value_target', 'candidate_offsets', 'valid_world_count',
+    'per_world_root_visit_counts', 'per_world_root_value_sums', 'simulations',
+)
+_MAIN_ACTION_INDEX = GLOBAL_FEATURE_NAMES.index('phase_main_action')
+
+
+def _compute_archived_lambda_game(job):
+    path, key, decision_count, lam = job
+    with np.load(path, allow_pickle=False) as archive:
+        arrays = {name: archive[name] for name in _ARCHIVE_LAMBDA_FIELDS}
+        metadata = json.loads(archive['metadata_json'].tobytes().decode('utf-8'))
+    labels, available, root_valid = archived_search_lambda_targets(arrays, metadata, lam)
+    main = arrays['global_features'][:, _MAIN_ACTION_INDEX] > .5
+    return (
+        key,
+        decision_count,
+        labels,
+        available,
+        int(main.sum()),
+        int(root_valid.sum()),
+        int(available.sum()),
+        int(available[main].sum()),
+        arrays['simulations'][root_valid].astype(np.int64, copy=False),
+    )
+
+
+def _compute_archived_lambda_chunk(jobs):
+    return [_compute_archived_lambda_game(job) for job in jobs]
 
 
 def offsets_for(games):
@@ -217,25 +265,42 @@ def archive_lambda_targets(config, output, training_index):
         targets=np.lib.format.open_memmap(partial/'targets.npy',mode='w+',dtype=np.float32,shape=(size,))
         mask=np.lib.format.open_memmap(partial/'mask.npy',mode='w+',dtype=np.bool_,shape=(size,))
         counts=Counter();budgets=Counter()
-        fields=('global_features','player_id','value_target','candidate_offsets','valid_world_count',
-                'per_world_root_visit_counts','per_world_root_value_sums','simulations')
         print(f'归档搜索λ：开始一次性生成Train标签，共{len(games)}局；不调用网络或搜索',flush=True)
-        for number,game in enumerate(games,1):
-            with np.load(game.path,allow_pickle=False) as archive:
-                arrays={name:archive[name] for name in fields}
-                metadata=json.loads(archive['metadata_json'].tobytes().decode('utf-8'))
-            labels,available,root_valid=archived_search_lambda_targets(arrays,metadata,config.outcome_lambda)
-            begin=offsets[game.key];end=begin+game.decision_count
-            targets[begin:end]=labels;mask[begin:end]=available
-            main=arrays['global_features'][:,GLOBAL_FEATURE_NAMES.index('phase_main_action')]>.5
-            counts.update(positions=len(available),main_positions=int(main.sum()),
-                root_positions=int(root_valid.sum()),eligible_positions=int(available.sum()),
-                eligible_main_positions=int(available[main].sum()))
-            budgets.update(int(x) for x in arrays['simulations'][root_valid])
-            if number%1000==0 or number==len(games):
-                write_json(partial/'progress.json',dict(status='building_targets',games=number,
-                    total_games=len(games),counts=dict(counts),seconds=time.perf_counter()-started))
-                print(f'归档搜索λ {number}/{len(games)}局，有效标签{counts["eligible_positions"]}/{counts["positions"]}',flush=True)
+        jobs = ((game.path, game.key, game.decision_count, config.outcome_lambda) for game in games)
+        target_workers = (
+            config.loader_workers
+            if config.loader_workers is not None
+            else min(8, max(1, os.cpu_count() or 1))
+        )
+        if target_workers > 1 and len(games) >= 64:
+            chunksize = min(32, max(1, len(games) // (target_workers * 4)))
+            with _OrderedWorkerPool(target_workers, _compute_archived_lambda_chunk, name='archive-lambda') as pool:
+                rows = pool.map_chunks(jobs, chunksize)
+                for number, row in enumerate(rows, 1):
+                    key, count, labels, available, main_n, root_n, elig_n, elig_main_n, root_sims = row
+                    begin = offsets[key]; end = begin + count
+                    targets[begin:end] = labels; mask[begin:end] = available
+                    counts.update(positions=len(available), main_positions=main_n,
+                        root_positions=root_n, eligible_positions=elig_n,
+                        eligible_main_positions=elig_main_n)
+                    budgets.update(int(x) for x in root_sims)
+                    if number % 1000 == 0 or number == len(games):
+                        write_json(partial/'progress.json', dict(status='building_targets', games=number,
+                            total_games=len(games), counts=dict(counts), seconds=time.perf_counter()-started))
+                        print(f'归档搜索λ {number}/{len(games)}局，有效标签{counts["eligible_positions"]}/{counts["positions"]}', flush=True)
+        else:
+            for number, job in enumerate(jobs, 1):
+                key, count, labels, available, main_n, root_n, elig_n, elig_main_n, root_sims = _compute_archived_lambda_game(job)
+                begin = offsets[key]; end = begin + count
+                targets[begin:end] = labels; mask[begin:end] = available
+                counts.update(positions=len(available), main_positions=main_n,
+                    root_positions=root_n, eligible_positions=elig_n,
+                    eligible_main_positions=elig_main_n)
+                budgets.update(int(x) for x in root_sims)
+                if number % 1000 == 0 or number == len(games):
+                    write_json(partial/'progress.json', dict(status='building_targets', games=number,
+                        total_games=len(games), counts=dict(counts), seconds=time.perf_counter()-started))
+                    print(f'归档搜索λ {number}/{len(games)}局，有效标签{counts["eligible_positions"]}/{counts["positions"]}', flush=True)
         targets.flush();mask.flush();del targets,mask
         for name in ('targets.npy','mask.npy'):
             with (partial/name).open('rb') as handle:os.fsync(handle.fileno())
@@ -392,7 +457,8 @@ def run(config, output, *, prepare_only=False, generate_targets_only=False, max_
             # training pool, labels, model or optimizer just to finish publishing.
             payload=load_alphazero_checkpoint(terminal_checkpoint)
             saved_config=dict(payload.learner_config);requested_config=asdict(config.learner)
-            saved_config.pop('checkpoint_every_steps');requested_config.pop('checkpoint_every_steps')
+            for execution_field in ('checkpoint_every_steps', 'validation_batch_size'):
+                saved_config.pop(execution_field, None); requested_config.pop(execution_field, None)
             if (payload.round_train_step!=plan['steps_target'] or payload.round_steps_target!=plan['steps_target']
                     or payload.round_index!=0 or payload.replay_identity.get('digest')!=identity.get('digest')
                     or saved_config!=requested_config):
@@ -406,19 +472,28 @@ def run(config, output, *, prepare_only=False, generate_targets_only=False, max_
             def warmup_progress(row):
                 write_json(output/'prefetch_progress.json',row|{'status':'warming'})
                 print(f'共享缓存 {row["games"]}/{row["total_games"]}局，{row["arena_bytes"]/2**30:.2f}GiB',flush=True)
+            resolved_loaders = (
+                config.loader_workers
+                if config.loader_workers is not None
+                else (min(12, max(config.training_workers, (os.cpu_count() or config.training_workers) // 2))
+                      if len(index.split_games('train')) >= 1000 else config.training_workers)
+            )
             prefetch=SharedReadonlyPrefetch(index,drawer,config.training_workers,
-                progress=warmup_progress)
+                progress=warmup_progress, loader_workers=resolved_loaders)
             cleanup.callback(prefetch.close)
             write_json(output/'prefetch_progress.json',dict(status='ready',workers=config.training_workers,
+                loader_workers=resolved_loaders, loader_worker_pids=list(prefetch.loader_worker_pids),
+                worker_pids=list(prefetch.train_worker_pids),
                 arena_bytes=prefetch.used_bytes,payload_bytes=index.cache.bytes,
                 warmup_seconds=prefetch.warmup_seconds))
-        validation_index=copy.copy(index);validation_index.cache=CompactGameCache(256*1024**2)
+        validation_index=copy.copy(index);validation_index.cache=CompactGameCache(config.validation_cache_mib*1024**2)
         targets = lambda_targets(config, output, teacher, index) if teacher is not None else None
         checkpoints.mkdir(exist_ok=True)
         saved=sorted(checkpoints.glob('step-*.pt'));latest=saved[-1] if saved else checkpoints/'initial.pt'
         if latest.exists():
             learner=OutcomeLearner.resume(latest,config.learner,replay_identity=identity,
-                round_index=0,round_steps_target=plan['steps_target'])
+                round_index=0,round_steps_target=plan['steps_target'],
+                compile_training=config.compile_training)
         else:
             learner=initialize(config,identity,plan['steps_target']);learner.save(latest)
         if targets is not None:

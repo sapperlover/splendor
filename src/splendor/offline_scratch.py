@@ -27,6 +27,9 @@ class ScratchOfflineConfig:
     draw_exposures: float = 12.0
     cache_mib: int = 8192
     training_workers: int = 4
+    validation_cache_mib: int = 2048
+    loader_workers: int | None = None
+    compile_training: bool = False
     initialization_seed: int = 36500000
     auxiliary_initialization_seed: int = 36100000
     sampling_seed: int = 34410000
@@ -46,6 +49,12 @@ class ScratchOfflineConfig:
             raise ValueError("exposures and cache must be positive")
         if type(self.training_workers) is not int or self.training_workers < 0:
             raise ValueError("training_workers must be a nonnegative integer")
+        if type(self.validation_cache_mib) is not int or self.validation_cache_mib <= 0:
+            raise ValueError("validation_cache_mib must be a positive integer")
+        if self.loader_workers is not None and (type(self.loader_workers) is not int or self.loader_workers <= 0):
+            raise ValueError("loader_workers must be a positive integer")
+        if type(self.compile_training) is not bool:
+            raise ValueError("compile_training must be bool")
         if not 0 < self.validation_positions <= 4096:
             raise ValueError("validation_positions must be in [1, 4096]")
         if self.learner.max_steps_per_round is not None:
@@ -90,7 +99,10 @@ def initialize_learner(config, identity, steps):
     if config.value_auxiliary is not None:
         torch.manual_seed(config.auxiliary_initialization_seed)
         model = add_auxiliary_heads(base, predict_score=ValueAuxiliaryConfig(**config.value_auxiliary).score_loss_weight > 0)
-    learner = AlphazeroLearner(model, config.learner, sampling_rng=DeterministicRng(config.sampling_seed))
+    learner = AlphazeroLearner(
+        model, config.learner, sampling_rng=DeterministicRng(config.sampling_seed),
+        compile_training=config.compile_training,
+    )
     learner.replay_identity = identity
     learner.round_steps_target = steps
     learner.parent_checkpoint = {"kind": "random_initialization", "seed": config.initialization_seed,

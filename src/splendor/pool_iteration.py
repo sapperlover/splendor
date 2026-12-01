@@ -118,13 +118,16 @@ def panel(template, checkpoint, opponent, output, *, opponent_name="P4V4"):
     config = FixedEvaluationConfig.from_dict(raw)
     if config_path.exists():
         frozen = FixedEvaluationConfig.from_dict(read_json(config_path))
+
         def protocol(value):
             value = value.to_dict()
-            value.pop("execution", None)
-            value.pop("game_seeds")
+            # The prepared panel uses its frozen execution and seed count.
+            for field in ("device", "workers", "execution", "game_seeds"):
+                value.pop(field, None)
             for name in ("policy_a", "policy_b"):
                 value[name].pop("inference", None)
             return value
+
         shared = min(len(frozen.game_seeds), len(config.game_seeds))
         if (protocol(config) != protocol(frozen)
                 or config.game_seeds[:shared] != frozen.game_seeds[:shared]):

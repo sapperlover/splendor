@@ -12,7 +12,7 @@ import torch
 from torch import nn
 from torch.nn.utils import clip_grad_norm_
 
-from .actor_critic import tensorize_state
+from .actor_critic import _packed_to_device, tensorize_state
 from .alphazero_train import (AlphazeroLearner, NonFiniteTrainingError, _cpu_scalar_sums,
     _torch_batch, alphazero_loss_sums, label_statistics, metric_ratios)
 from .entity_attention import EntityAttention, EntityAttentionConfig
@@ -172,26 +172,45 @@ class OutcomeLearner(AlphazeroLearner):
             raise ValueError('Outcome fitting requires separate batches and no auxiliary objectives')
         self.model.train()
         p = _torch_batch(batch, self.device)
-        actor_logits = self.model.policy_logits(batch.decisions)
+        joint_value = self._supports_joint_value_encoding()
+        if joint_value:
+            actor_logits, value_output = self._forward_policy_and_value(
+                batch.decisions, value_batch.decisions, wdl=wdl)
+            if wdl:
+                outcome_logits = value_output
+                probabilities = outcome_logits.softmax(-1)
+                values = probabilities[:, 0]-probabilities[:, 2]
+            else:
+                values = value_output
+        else:
+            actor_logits = self._forward_policy_logits(batch.decisions)
         terms = alphazero_loss_sums(actor_logits, torch.zeros_like(p['value_targets']), **p)
-        state = EncodedStateBatch(**{k: getattr(value_batch.decisions, k)
-                                     for k in EncodedStateBatch.__dataclass_fields__})
-        if wdl:
-            outcome_logits = self.model.wdl_logits_from_state(state)
+        if wdl and not joint_value:
+            outcome_logits = self._forward_wdl_logits_from_state(value_batch.decisions)
             probabilities = outcome_logits.softmax(-1)
             values = probabilities[:, 0]-probabilities[:, 2]
             labels = terminal_one_hot(value_batch.value_targets)
-        else:
-            values = self.model.value_from_state(state)
+        elif not wdl and not joint_value:
+            values = self._forward_value_from_state(value_batch.decisions)
+        if wdl:
+            labels = terminal_one_hot(value_batch.value_targets)
         if self.outcome_targets is not None:
             refs = references[len(batch.value_targets):]
             ids = [self.outcome_offsets[(r.round_index, r.game_id)]+r.decision_index for r in refs]
             labels = np.asarray(self.outcome_targets[ids])
-        target = torch.as_tensor(labels, device=self.device)
-        weight = torch.as_tensor(value_batch.value_weights, device=self.device)
+        readback = {
+            "target": labels,
+            "weight": value_batch.value_weights,
+            "value_targets": value_batch.value_targets,
+        }
+        if self.outcome_target_mask is not None:
+            readback["outcome_mask"] = self.outcome_target_mask[ids]
+        moved = _packed_to_device(readback, self.device)
+        target = moved["target"]
+        weight = moved["weight"]
         train_weight = weight
         if self.outcome_target_mask is not None:
-            train_weight = weight * torch.as_tensor(self.outcome_target_mask[ids], device=self.device)
+            train_weight = weight * moved["outcome_mask"]
         denominator = train_weight.sum().clamp_min(torch.finfo(torch.float32).tiny)
         if wdl:
             train_sum = (-(target*outcome_logits.log_softmax(-1)).sum(-1)*train_weight).sum()
@@ -199,25 +218,31 @@ class OutcomeLearner(AlphazeroLearner):
         else:
             train_sum = ((values-target).square()*train_weight).sum()
             metric = 'lambda_train_mse'
-        z = torch.as_tensor(value_batch.value_targets, device=self.device)
+        z = moved["value_targets"]
         mse_sum = ((values-z).square()*weight).sum()
         total = self.config.policy_loss_weight*terms.policy_loss + self.config.value_loss_weight*train_sum/denominator
         finite = torch.isfinite(outcome_logits).all() if wdl else torch.isfinite(values).all()
-        if not bool(torch.isfinite(actor_logits).all() & finite & torch.isfinite(total)):
-            raise NonFiniteTrainingError('Nonfinite outcome update', details={'step': self.round_train_step})
+        finite_forward = torch.isfinite(actor_logits).all() & finite & torch.isfinite(total)
         self.optimizer.zero_grad(set_to_none=True)
         total.backward()
-        norm = float(clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm))
+        norm_tensor = clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+        sums = _cpu_scalar_sums(dict(
+            _finite_forward=finite_forward.to(dtype=torch.float32),
+            _grad_norm=norm_tensor,
+            policy_ce_sum=terms.policy_ce_sum,
+            policy_weight_sum=terms.policy_weight_sum, entropy_sum=terms.entropy_sum,
+            value_sq_sum=mse_sum, value_weight_sum=weight.sum(), **{metric+'_sum': train_sum},
+            outcome_train_weight_sum=train_weight.sum(),
+            total_loss=total))
+        finite_ok = bool(sums.pop('_finite_forward'))
+        norm = float(sums.pop('_grad_norm'))
+        if not finite_ok:
+            raise NonFiniteTrainingError('Nonfinite outcome update', details={'step': self.round_train_step})
         if not np.isfinite(norm):
             raise NonFiniteTrainingError('Nonfinite outcome gradient', details={'step': self.round_train_step})
         self.optimizer.step()
         self.round_train_step += 1
         self.total_train_step += 1
-        sums = _cpu_scalar_sums(dict(policy_ce_sum=terms.policy_ce_sum,
-            policy_weight_sum=terms.policy_weight_sum, entropy_sum=terms.entropy_sum,
-            value_sq_sum=mse_sum, value_weight_sum=weight.sum(), **{metric+'_sum': train_sum},
-            outcome_train_weight_sum=train_weight.sum(),
-            total_loss=total))
         sums.update(label_statistics(batch))
         sums.update({k:v for k,v in label_statistics(value_batch).items() if k.startswith('value_')})
         ratios = metric_ratios(sums)

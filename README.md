@@ -1,8 +1,14 @@
 # Splendor 双人 AI
 
+2026-11-30，[云端 4090 D 执行配置](docs/guides/cloud_4090d_zh-CN.md)已同步到在线启动器和评测、离线重训预设。采集 W12，训练 4 worker、12 loader；训练侧使用单块 pinned packed H2D（未回退逐张量 `pin_memory()`），在线轮末 greedy 用 CPU12，独立 greedy 默认 CPU8、GPU eager 作为独立预设。
+
+256×4 最新 100k 离线目标的池与正式训练计划已落盘，池准备、复核、训练和评测命令及实际缓存限制见[云端配置说明](docs/guides/cloud_4090d_zh-CN.md#2564-最新-100k-离线目标)。正式训练未启动。
+
+2026-11-27 的历史在线发布接入 `--loader-workers`。已开始的轮末评测可按原设备和进程数继续，包括在模板升级后恢复 CPU greedy。[在线启动与恢复](docs/guides/value_outcome_zh-CN.md#λ161924-与-fpu-的-60k-分支)
+
 新建评测默认面向云端整卡。日常和在线搜索都用配置 A（12 worker、2000 活跃局上限、B500、1 ms 合批等待）。本机评测使用指南里的手动配置。[评测配置与命令](docs/guides/evaluation_zh-CN.md)
 
-2026-11-26，λ161924＋FPU 在线入口已接入原生共享推理搬运、并行 NPZ 校验复用和 4-worker 训练预取。采集使用 W14、候选桶对齐 shm 写入及精简 B 桶；搜索评测 A 使用 2000 活跃局和 1ms 合批等待。采集达到回合上限时自动换种子补采。训练 worker 异常退出会报告并释放资源，原命令可从最近已提交的 checkpoint 恢复。[构建、配置与恢复](docs/guides/value_outcome_zh-CN.md#λ161924-与-fpu-的-60k-分支)
+2026-11-26，λ161924＋FPU 在线入口已接入原生共享推理搬运、并行 NPZ 校验复用和 4-worker 训练预取。当时的采集发布使用 W14、候选桶对齐 shm 写入及精简 B 桶。采集达到回合上限时自动换种子补采。训练 worker 异常退出会报告并释放资源，原命令可从最近已提交的 checkpoint 恢复。[构建、配置与恢复](docs/guides/value_outcome_zh-CN.md#λ161924-与-fpu-的-60k-分支)
 
 2026-11-25，[λ＋FPU 自迭代](docs/guides/value_outcome_zh-CN.md#在线混合预算自迭代)从第四轮起每轮 4,000 步，轮末对原 R37 跑 1,000 pair greedy 和 1,000 pair 双方 FPU S128N1（各总 128）。
 

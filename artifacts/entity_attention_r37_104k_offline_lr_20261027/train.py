@@ -50,7 +50,12 @@ def initialize_learner(config, identity, steps):
     if asdict(model_config_from_dict(parent.model_config)) != asdict(model.config):
         raise ValueError("R37 model architecture differs from the frozen offline model")
     model.load_state_dict(parent.model_state_dict, strict=True)
-    learner = AlphazeroLearner(model, config.learner, sampling_rng=DeterministicRng(config.sampling_seed))
+    learner = AlphazeroLearner(
+        model,
+        config.learner,
+        sampling_rng=DeterministicRng(config.sampling_seed),
+        compile_training=config.compile_training,
+    )
     learner.replay_identity = identity
     learner.round_steps_target = steps
     learner.parent_checkpoint = {"path": config.initial_checkpoint, "sha256": config.initial_checkpoint_sha256,

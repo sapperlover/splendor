@@ -521,3 +521,67 @@ def test_terminal_recovery_keeps_checkpoint_replay_identity_checks(mixed,tmp_pat
     with pytest.raises(ValueError,match='Terminal checkpoint'):
         run(cfg,out)
     assert read_json(out/'progress.json')['status']=='incomplete'
+
+
+def test_offline_execution_knobs_and_nonfinite_single_sync_guard(archived_config,tmp_path,monkeypatch):
+    import splendor.offline_outcome as entry
+    from splendor.alphazero_train import NonFiniteTrainingError
+    from splendor.offline_mixed_budget import make_batch_drawer
+    from splendor.rng import DeterministicRng
+    monkeypatch.setattr(entry,'source_identity',lambda *_:{'test':True})
+    assert archived_config.validation_cache_mib == 2048
+    out = tmp_path / 'exec_resume'
+    run(archived_config, out, max_steps_this_session=4)
+    # Changing validation_batch_size, validation_cache_mib, loader_workers, compile_training
+    # must resume the exact same frozen run and match an uninterrupted run bitwise.
+    resumed_cfg = replace(
+        archived_config,
+        validation_cache_mib=1024,
+        loader_workers=2,
+        compile_training=False,
+        learner=replace(archived_config.learner, validation_batch_size=32),
+    )
+    run(resumed_cfg, out)
+    ref = tmp_path / 'ref'
+    run(archived_config, ref)
+    assert_same_checkpoint(ref / 'checkpoints/final.pt', out / 'checkpoints/final.pt')
+
+    # Single-sync NonFiniteTrainingError must fire before optimizer.step() without mutating weights.
+    index, pool, identity, _, plan = prepare_inputs(archived_config, tmp_path / 'nan_case')
+    learner = entry.initialize(archived_config, identity, plan['steps_target'])
+    learner.outcome_targets, learner.outcome_offsets, learner.outcome_target_mask = entry.archive_lambda_targets(
+        archived_config, tmp_path / 'nan_case', index
+    )
+    learner.outcome_target_source = 'archive_search'
+    before_weights = {k: v.clone() for k, v in learner.model.state_dict().items()}
+    drawer = make_batch_drawer(index, pool, archived_config.learner.batch_size)
+    drawn = drawer(DeterministicRng(1))
+    from splendor.selfplay_data import collate_selfplay_samples
+    batch = collate_selfplay_samples(drawn.samples)
+    value_batch = collate_selfplay_samples(drawn.value_samples)
+    value_batch.decisions.global_features[...] = np.nan
+    with pytest.raises(NonFiniteTrainingError, match='Nonfinite outcome'):
+        learner.train_step(batch, value_batch=value_batch, references=drawn.references)
+    for k, v in before_weights.items():
+        torch.testing.assert_close(v, learner.model.state_dict()[k], rtol=0, atol=0)
+
+
+def test_parallel_archive_lambda_targets_matches_serial(archived_config,tmp_path,monkeypatch):
+    import splendor.offline_outcome as entry
+    monkeypatch.setattr(entry,'source_identity',lambda *_:{'test':True})
+    serial_dir, parallel_dir = tmp_path / 'ser_lam', tmp_path / 'par_lam'
+    idx_s, *_ = prepare_inputs(archived_config, serial_dir)
+    idx_p, *_ = prepare_inputs(replace(archived_config, loader_workers=2), parallel_dir)
+    t_s, o_s, m_s = entry.archive_lambda_targets(replace(archived_config, loader_workers=1), serial_dir, idx_s)
+    # Exercise _compute_archived_lambda_chunk directly through _OrderedWorkerPool.
+    from splendor.training_prefetch import _OrderedWorkerPool
+    games = idx_p.split_games('train')
+    jobs = [(g.path, g.key, g.decision_count, archived_config.outcome_lambda) for g in games]
+    with _OrderedWorkerPool(2, entry._compute_archived_lambda_chunk, name='test-lam') as pool:
+        rows = list(pool.map_chunks(jobs, 1))
+    assert len(rows) == len(games)
+    for g, row in zip(games, rows, strict=True):
+        key, count, labels, available, *_ = row
+        begin = o_s[key]
+        np.testing.assert_array_equal(labels, t_s[begin:begin + count])
+        np.testing.assert_array_equal(available, m_s[begin:begin + count])

@@ -160,21 +160,39 @@ def test_real_greedy_panel_resumes(source, tmp_path):
     plan, config, _ = setup_plan(tmp_path, source)
     p = config.initialization['checkpoint']['path']
     out = tmp_path / 'panel.json'
-    result = pool_iteration.panel(plan['greedy_evaluation'], p, p, out)
+    cpu_template = {**plan['greedy_evaluation'], 'workers': 2, 'pairs': 2}
+    result = pool_iteration.panel(cpu_template, p, p, out)
     first = read_json(out)
     assert result.summary['passed']
-    pool_iteration.panel(plan['greedy_evaluation'], p, p, out)
+    pool_iteration.panel(cpu_template, p, p, out)
     resumed = read_json(out)
     assert resumed['win_rate_score'] == first['win_rate_score']
     assert resumed['pairs'] == first['pairs']
     config_path = out.with_name(out.stem + '_config.json')
     frozen_bytes = config_path.read_bytes()
-    larger = {**plan['greedy_evaluation'], 'pairs': len(first['pairs']) + 1}
-    result = pool_iteration.panel(larger, p, p, out)
-    assert result.summary['pairs'] == first['pairs']
+    game_logs = out.with_name(out.name + '.games')
+    finished_pair = game_logs / 'pair-0000000.jsonl'
+    finished_bytes = finished_pair.read_bytes()
+    interrupted_pair = game_logs / 'pair-0000001.jsonl'
+    first_game = interrupted_pair.read_bytes().splitlines(keepends=True)[0]
+    interrupted_pair.write_bytes(first_game)
+
+    gpu_execution = {'backend': 'native_cuda_pool', 'batch_interface': 'native', 'native_transport': 'reused'}
+    gpu_template = {**cpu_template, 'device': 'cuda', 'workers': 1, 'execution': gpu_execution, 'pairs': 3}
+    result = pool_iteration.panel(gpu_template, p, p, out)
+    assert result.summary['runtime'] == {'device': 'cpu', 'workers': 2}
+    assert result.summary['completed_pairs'] == result.summary['total_pairs'] == 2
+    assert result.summary['pairs'][0] == first['pairs'][0]
+    replayed, original = result.summary['pairs'][1], first['pairs'][1]
+    for actual, expected in zip(replayed['games'], original['games'], strict=True):
+        # Replayed cycle draws write a new diagnostic trace path.
+        assert {key: value for key, value in actual.items() if key != 'failure_scene'} == {
+            key: value for key, value in expected.items() if key != 'failure_scene'
+        }
     assert config_path.read_bytes() == frozen_bytes
+    assert finished_pair.read_bytes() == finished_bytes
     with pytest.raises(ValueError, match='prepared evaluation protocol'):
-        pool_iteration.panel({**larger, 'seed_start': larger['seed_start'] + 1}, p, p, out)
+        pool_iteration.panel({**gpu_template, 'seed_start': gpu_template['seed_start'] + 1}, p, p, out)
 
 
 @pytest.mark.parametrize('policy_games', [None, 2])

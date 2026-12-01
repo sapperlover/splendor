@@ -132,3 +132,83 @@ def test_pool_interrupt_keeps_finished_games_and_resumes(tmp_path):
     result = run_fixed_evaluation(config, output, resume=True, require_scored_pairs=True)
     assert result.summary['passed'] and result.summary['completed_pairs'] == 2
     assert all(len(records) == 2 for records in result.pair_records.values())
+
+
+def test_summary_checkpoints_update_incrementally_without_rescanning_directory(tmp_path, monkeypatch):
+    from splendor.evaluation import EvaluationGameStore
+    torch.set_num_threads(1)
+    config = _config(tmp_path, pipeline_slots=1)
+    config = replace(
+        config,
+        policy_a=SerializablePolicySpec.greedy_checkpoint('A', config.policy_a.checkpoint),
+        policy_b=SerializablePolicySpec.greedy_checkpoint('B', config.policy_b.checkpoint),
+        game_seeds=(91, 92, 93),
+    )
+    full_scans = []
+    original_games = EvaluationGameStore.games
+
+    def counted_games(self, index=0, block=0):
+        key = (-1, -1) if self.flat else (index, block)
+        if key not in self._cache:
+            full_scans.append(len(full_scans))
+        return original_games(self, index, block)
+
+    monkeypatch.setattr(EvaluationGameStore, 'games', counted_games)
+    result = run_fixed_evaluation(config, tmp_path / 'inc.json', summary_every=1)
+    assert result.summary['passed'] and result.summary['completed_pairs'] == 3
+    # Only startup checks (2) + final authoritative pass (1), never per-checkpoint scans.
+    assert len(full_scans) <= 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+def test_pool_greedy_cuda_compiled_matches_cpu_serial(tmp_path):
+    from splendor.entity_attention import EntityAttention, EntityAttentionConfig
+    from splendor.features import FEATURE_SCHEMA_VERSION
+    from splendor.ppo import TRAINING_CHECKPOINT_FORMAT_VERSION
+    from splendor.replay import RULESET_ID
+    from dataclasses import asdict
+
+    torch.set_num_threads(1)
+    paths = []
+    for name, seed in (('a.pt', 41), ('b.pt', 42)):
+        torch.manual_seed(seed)
+        model = EntityAttention(EntityAttentionConfig(
+            hidden=32, heads=2, layers=1, ffn_hidden=64,
+            market_relations=True, value_readout='global_players_market'))
+        path = tmp_path / name
+        torch.save({
+            'format_version': TRAINING_CHECKPOINT_FORMAT_VERSION,
+            'feature_schema_version': FEATURE_SCHEMA_VERSION,
+            'metadata': {'rules_version': RULESET_ID},
+            'model_config': asdict(model.config),
+            'model_state_dict': model.state_dict(),
+        }, path)
+        paths.append(path)
+    a, b = paths
+    config = FixedEvaluationConfig(
+        SerializablePolicySpec.greedy_checkpoint('A', a),
+        SerializablePolicySpec.greedy_checkpoint('B', b),
+        (91,),
+        policy_seed_base=52,
+        bootstrap_resamples=10,
+        bootstrap_seed=9,
+        device='cuda',
+        execution={
+            'backend': 'native_cuda_pool', 'search_workers': 2, 'total_active_games': 2,
+            'batch_interface': 'native', 'max_batch_size': 16, 'local_microbatch': 8,
+            'shared_slots': 2, 'shared_candidate_width': 256, 'max_batch_wait_ms': 1,
+            'pipeline_slots': 2, 'inference_mode': 'compiled', 'compile_mode': 'native-cudagraph',
+            'batch_buckets': [8, 16], 'candidate_buckets': [32, 48, 64],
+            'compile_failure_policy': 'fail_fast', 'native_transport': 'reused',
+        },
+    )
+    pooled = run_fixed_evaluation(config, tmp_path / 'cuda_greedy.json')
+    serial = run_fixed_evaluation(replace(config, device='cpu', execution=None), tmp_path / 'cpu_greedy.json')
+    assert pooled.summary['passed'] and serial.summary['passed']
+    actual = sorted(pooled.pair_records[0], key=lambda r: r['game_in_pair'])
+    expected = sorted(serial.pair_records[0], key=lambda r: r['game_in_pair'])
+    for row_a, row_b in zip(actual, expected, strict=True):
+        assert row_a['final_state_digest'] == row_b['final_state_digest']
+        assert row_a['outcome_for_a'] == row_b['outcome_for_a']
+        assert row_a['policy_a_stats']['simulations'] == 0
+        assert row_a['policy_b_stats']['simulations'] == 0

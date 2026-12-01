@@ -11,9 +11,9 @@
 | 项目 | 默认行为 |
 | --- | --- |
 | 会话统计 | 流式累计步数、位置数、loss总和及首尾值；不在内存保留全部step字典 |
-| CPU供数 | `training_workers=4`，spawn进程，共享同一份只读压缩训练池，最多预取4组batch |
-| 传输与同步 | 分离value／辅助分支只上传状态与所需标签；指标及任务梯度范数批量回读；更新前有限性检查合并执行 |
-| 缓存 | 按各实验池大小配置，**18GiB不是通用默认值**；`cache_mib`或旧入口的`replay_cache_bytes`保持独立设置 |
+| CPU供数与并行预热 | `training_workers=4` 常驻预取，支持独立 `loader_workers`（大池默认自动用至多 12 核并发解码 `memfd`，归档搜索 λ 标签亦并行生成），共享只读压缩训练池 |
+| 传输与同步 | 多张量先写入单块 pinned host buffer，再以 `non_blocking=True` 一次性 H2D，GPU 端按 view 切分（未回退逐张量 `pin_memory()`）；CPU `EncodedDecisionBatch` 的候选非空校验在 NumPy 完成；value 样本只 collate 状态、目标与权重，不再经 Pipe 传输候选字段；单步有限性检查、梯度范数与标量回读合并为单次 GPU→CPU 同步；可选执行开关 `compile_training` 启用 CUDA `torch.compile` 训练图 |
+| 训练与验证缓存 | 训练池按各实验大小配置（**18GiB不是通用默认值**）；`offline_objectives` / `offline_outcome` 系列通用默认独立验证缓存 `validation_cache_mib=2048`（仅覆盖 ≤2,500 局小留出集；60k／104k 整卡重训须按完整留出调高至 `6144`/`10240 MiB` 避免重复冷解压），全量验证在 GPU 端累计后单次同步回读，恢复允许调整 `validation_batch_size` |
 
 以上worker默认覆盖当前源码的`offline_train`、`offline_objectives`、`offline_scratch`、`offline_mixed_budget`、`offline_early_stopping`、`offline_finetune`、`offline_continuation`。支持普通共享batch、高预算policy／全预算value分离batch、PSW、旧终局辅助和continuation辅助。`training_workers=0`显式选择原串行供数，适合小型工程验证；不自动降级。流式统计与已接入的传输优化是公共训练器内建行为，无需再设开关。
 
@@ -21,7 +21,7 @@
 
 ## 缓存和恢复
 
-4 worker路径先完整预热压缩训练数据和所需辅助标签，写入一个Linux memfd；worker只读映射同一份数组，不各建一份大缓存。所选容量必须容纳**整个压缩训练池、标签及64字节对齐开销**；不足时明确报错并回收进程。它是固定训练池，不是自动淘汰的LRU。验证使用独立256MiB流式缓存，避免驱逐训练数据。
+4 worker路径先完整预热压缩训练数据和所需辅助标签，写入一个Linux memfd；worker只读映射同一份数组，不各建一份大缓存。所选容量必须容纳**整个压缩训练池、标签及64字节对齐开销**；不足时明确报错并回收进程。它是固定训练池，不是自动淘汰的LRU。验证使用独立验证缓存（通用默认2048MiB；本次4090D配置见下节），避免驱逐训练数据。
 
 缓存不是整个进程树的内存上限。容量选择应结合预热记录中的`arena_bytes`、batch与worker私有内存以及系统可用内存。RSS会重复计入共享映射，应结合PSS观察。本次104k双辅助和44k仅value组均设18GiB；双辅助共享区的保守上界约16.76GiB，44k组在此更保守上界内。此为原完整policy池实测加新增标签／对齐的容量核算，未重新预热两份完整池。
 
@@ -49,3 +49,46 @@ bash scripts/run_attention128_value44k_20261024.sh
 单组入口可用`prepare`核对冻结计划及实际发布，不开始训练。总队列仍在前一组训练、选点、greedy1000pair和搜索A500pair全部成功后交接；失败／中断停止。
 
 2026-11-20新增[标量MC／归档搜索λ离线对照](value_outcome_zh-CN.md)：`offline_outcome`复用上述4 worker、流式累计和state-only传输；近期60k池全量核算共享区含对齐上界8.80GiB，容量10GiB。归档搜索λ标签与缺失mask只生成一次，由父进程另行只读映射，不写入或复制worker共享池；无需教师推理。WDL路径暂时搁置。正式训练未启动，命令与恢复边界见专题。
+
+## 云端4090D整卡离线重训
+
+2026-11-30新增两份独立执行配置，分别克隆现有60k标量λ与104k R37低学习率基准：
+
+| 实验 | 新配置 | 训练缓存 | 验证缓存 | 实际整局留出 |
+| --- | --- | ---: | ---: | ---: |
+| 60k归档搜索标量λ | [offline_cloud_4090d_60k_scalar_lambda.json](../../configs/entity_attention_v1/offline_cloud_4090d_60k_scalar_lambda.json) | 10240MiB | 6144MiB | 6020局／481516位置 |
+| 104k R37 lr2e-5 | [offline_cloud_4090d_104k_r37_lr2e5.json](../../configs/entity_attention_v1/offline_cloud_4090d_104k_r37_lr2e5.json) | 18432MiB | 10240MiB | 10463局／835367位置 |
+
+两份配置只相对各自基准设置`training_workers=4`、`loader_workers=12`、`compile_training=false`、`learner.validation_batch_size=2048`，并加入上述`validation_cache_mib`；`cache_mib`沿用10240／18432MiB。数据清单与SHA、整局split、种子、模型结构、初始化、学习率、优化器、目标／辅助权重、抽样协议、验证节点和早停等算法或输入身份字段保持基准原值。60k仍从随机初始化和新AdamW开始；104k仍仅加载R37权重并使用全新AdamW／离线RNG，本段从step0计数。
+
+`validation_cache_mib` 按 3,000 局／240,521 位置实测占用的 2,175.1 MiB 外推到完整留出，并预留余量。首次重训记录完整留出占用、冷缓存加载耗时与重复验证的 miss 数，据此调整验证缓存。
+
+104k训练前必须先按[归档恢复说明](../../artifacts/repository_archive_20261124/README.md#恢复)恢复已外置的93537个Train NPZ；10463个validation仍在本机。未恢复时冻结清单的大小／mtime身份检查会明确失败。
+
+60k使用真实`offline_outcome`模块入口。从仓库根目录执行，新输出目录与旧实验分离：
+
+```bash
+cd /home/lc/下载/splendor
+conda run --no-capture-output -n splendor env \
+  PYTHONPATH=src OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  python -u -m splendor.offline_outcome \
+  --config configs/entity_attention_v1/offline_cloud_4090d_60k_scalar_lambda.json \
+  --output runs/offline_cloud_4090d_60k_scalar_lambda_20261130
+```
+
+该入口解析为`OutcomeOfflineConfig`；首次运行会先生成归档搜索λ标签再训练，不启动棋力评测。`--prepare-only`只冻结计划，`--generate-targets-only`只生成标签，完成后另用同一配置和输出目录加`--select-only`执行选点。中断恢复使用完全相同的命令、配置与输出目录，继续该输出的checkpoint、AdamW、抽样／Torch RNG及已冻结标签。
+
+104k使用专题内的直接训练入口。从仓库根目录执行：
+
+```bash
+cd /home/lc/下载/splendor
+conda run --no-capture-output -n splendor env \
+  PYTHONPATH=src OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  python -u artifacts/entity_attention_r37_104k_offline_lr_20261027/train.py \
+  --config configs/entity_attention_v1/offline_cloud_4090d_104k_r37_lr2e5.json \
+  --output runs/offline_cloud_4090d_104k_r37_lr2e5_20261130
+```
+
+该入口解析为专题`R37OfflineConfig`，直接复用公共训练器的供数、5%完整留出、早停和恢复；不经过历史`run.py`监督器，不自动跑评测。完成后另用同一配置和输出目录加`--select-only`选点，`--prepare-only`只准备。恢复同样使用相同命令、配置与输出目录，延续该实验自己的checkpoint、AdamW和RNG；更换输出目录会形成另一个执行身份。
+
+这两组容量由对应的整卡重训预设提供。历史启动器继续使用各自的冻结配置，通用 `validation_cache_mib` 默认值为 2,048 MiB。

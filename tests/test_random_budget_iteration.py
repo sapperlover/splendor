@@ -35,14 +35,19 @@ def test_policy_quotas_are_exact_cumulative_sixths():
             assert total == step * 256 * numerator // 6
 
 
-def test_online_pipeline_uses_four_worker_training_and_pool14_defaults():
+def test_online_pipeline_uses_4090d_collection_and_evaluation_presets():
     root = Path(__file__).resolve().parents[1]
     config = json.loads(
         (root / "configs/entity_attention_v1/lambda161924_fpu_p60k_iteration_20261124.json").read_text())
     cfg = iteration.Config.from_dict(config)
     assert cfg.training_workers == 4
+    assert cfg.loader_workers == 12
+    assert cfg.validation_workers == 8
     assert cfg.retained_cache_bytes == 17179869184
-    assert cfg.selfplay.execution["search_workers"] == 14
+    assert cfg.learner.validation_batch_size == 2048
+    assert cfg.selfplay.execution["search_workers"] == 12
+    assert cfg.selfplay.execution["total_active_games"] == 2000
+    assert cfg.selfplay.execution["max_batch_wait_ms"] == 5
     assert cfg.selfplay.execution["batch_buckets"] == [64, 128, 256, 500]
     assert cfg.selfplay.execution["candidate_buckets"] == [16, 32, 48, 64]
     cloud = cfg.search_evaluation["execution"]
@@ -57,6 +62,13 @@ def test_online_pipeline_uses_four_worker_training_and_pool14_defaults():
         "max_batch_wait_ms": 1, "shared_slots": 2, "shared_candidate_width": 256,
         "precision": "float32", "compile_mode": "native-cudagraph",
     }
+    greedy = json.loads((root / "configs/entity_attention_v1/evaluation_greedy_r43.json").read_text())
+    assert cfg.greedy_evaluation["device"] == "cpu"
+    assert cfg.greedy_evaluation["workers"] == 12
+    assert "execution" not in cfg.greedy_evaluation
+    assert greedy["device"] == "cpu"
+    assert greedy["workers"] == 8
+    assert "execution" not in greedy
     for path in (
         root / "configs/entity_attention_v1/evaluation_online_search_a_fpu_r37.json",
         root / "configs/entity_attention_v1/evaluation_search_a_r43.json",
@@ -65,7 +77,21 @@ def test_online_pipeline_uses_four_worker_training_and_pool14_defaults():
         assert execution == cloud
     launcher = (root / "scripts/run_lambda_online_iteration_20261124.py").read_text()
     assert 'env.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "4")' in launcher
-    assert "source_cloud_gpu_defaults" in launcher
+    assert "source_cloud_4090d_20261130" in launcher
+
+
+def test_greedy_pool_and_validation_batch_updates_preserve_training_identity():
+    import copy
+    root = Path(__file__).resolve().parents[1]
+    new = json.loads((root / "configs/entity_attention_v1/lambda161924_fpu_p60k_iteration_20261124.json").read_text())
+    old = copy.deepcopy(new)
+    old["greedy_evaluation"].update(
+        device="cuda", workers=1,
+        execution=dict(new["search_evaluation"]["execution"], search_workers=14, total_active_games=4000),
+    )
+    old["learner"]["validation_batch_size"] = 256
+    old["loader_workers"] = 8
+    assert iteration._algorithm_config(old) == iteration._algorithm_config(new)
 
 
 def test_random_old_eviction_then_online_fifo_and_no_reentry():

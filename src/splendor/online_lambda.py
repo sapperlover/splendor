@@ -23,30 +23,48 @@ def _archive_identity(game):
     return _digest([game["path"], game["size"], game["mtime_ns"], game["decision_count"]])
 
 
-def _write_source(folder, identity, games, teacher_sha):
+def _load_online_lambda_game(job):
+    game, lam, teacher_sha = job
+    path = game["path"]
+    with np.load(path, allow_pickle=False) as archive:
+        metadata = json.loads(archive["metadata_json"].tobytes().decode("utf-8"))
+        if metadata.get("data_schema") != DATA_SCHEMA_V3:
+            raise ValueError(f"Online λ requires V3 search statistics: {path}")
+        fields = ("round_index", "run_id", "game_id", "split", "decision_count")
+        if any(metadata.get(key) != game[key] for key in fields):
+            raise ValueError(f"Online λ source game identity changed: {path}")
+        provenance = {key: metadata[key] for key in ("checkpoint_sha256", "search_training")}
+        if teacher_sha is not None and provenance["checkpoint_sha256"] != teacher_sha:
+            raise ValueError(f"Online λ collection teacher does not match the round: {path}")
+        arrays = {name: archive[name] for name in ROOT_FIELDS}
+    labels, valid, _ = archived_search_lambda_targets(arrays, metadata, lam)
+    return game, provenance, labels, valid
+
+
+def _load_online_lambda_chunk(jobs):
+    return [_load_online_lambda_game(job) for job in jobs]
+
+
+def _write_source(folder, identity, games, teacher_sha, *, workers: int = 1):
     positions = sum(game["decision_count"] for game in games)
     targets = np.empty(positions, dtype=np.float32)
     mask = np.empty(positions, dtype=np.bool_)
     entries, source = {}, None
     offset = 0
-    for game in games:
-        path = game["path"]
-        with np.load(path, allow_pickle=False) as archive:
-            metadata = json.loads(archive["metadata_json"].tobytes().decode("utf-8"))
-            if metadata.get("data_schema") != DATA_SCHEMA_V3:
-                raise ValueError(f"Online λ requires V3 search statistics: {path}")
-            fields = ("round_index", "run_id", "game_id", "split", "decision_count")
-            if any(metadata.get(key) != game[key] for key in fields):
-                raise ValueError(f"Online λ source game identity changed: {path}")
-            provenance = {key: metadata[key] for key in ("checkpoint_sha256", "search_training")}
-            if teacher_sha is not None and provenance["checkpoint_sha256"] != teacher_sha:
-                raise ValueError(f"Online λ collection teacher does not match the round: {path}")
-            if source is None:
-                source = provenance
-            elif provenance != source:
-                raise ValueError(f"Online λ source contains mixed teachers or search settings: {path}")
-            arrays = {name: archive[name] for name in ROOT_FIELDS}
-        labels, valid, _ = archived_search_lambda_targets(arrays, metadata, identity["outcome_lambda"])
+    lam = identity["outcome_lambda"]
+    jobs = ((game, lam, teacher_sha) for game in games)
+    if workers > 1 and len(games) >= 64:
+        from .training_prefetch import _OrderedWorkerPool
+        chunksize = min(32, max(1, len(games) // (workers * 4)))
+        with _OrderedWorkerPool(workers, _load_online_lambda_chunk, name="online-lambda") as pool:
+            rows = list(pool.map_chunks(jobs, chunksize))
+    else:
+        rows = (_load_online_lambda_game(job) for job in jobs)
+    for game, provenance, labels, valid in rows:
+        if source is None:
+            source = provenance
+        elif provenance != source:
+            raise ValueError(f"Online λ source contains mixed teachers or search settings: {game['path']}")
         stop = offset + game["decision_count"]
         targets[offset:stop], mask[offset:stop] = labels, valid
         entries[str(game["game_id"])] = [offset, _archive_identity(game)]
@@ -68,8 +86,10 @@ def _write_source(folder, identity, games, teacher_sha):
         pending.rename(folder)
 
 
-def prepare_round_targets(root, manifest_path, snapshot, *, lam, collection_round, previous_sources):
+def prepare_round_targets(root, manifest_path, snapshot, *, lam, collection_round, previous_sources, workers: int = 1):
     """Publish labels by source collection and bind the active Train rows to this round."""
+    if type(workers) is not int or workers <= 0:
+        raise ValueError("online lambda workers must be a positive integer")
     groups = {}
     for game in snapshot["games"]:
         if game["split"] == "train":
@@ -89,7 +109,7 @@ def prepare_round_targets(root, manifest_path, snapshot, *, lam, collection_roun
         if not folder.exists():
             if committed is not None or expected_source is not None:
                 raise ValueError(f"Committed round λ labels are missing: {folder}")
-            _write_source(folder, identity, games, teacher_sha)
+            _write_source(folder, identity, games, teacher_sha, workers=workers)
         source_sha = sha256(source_path)
         if expected_source is not None and expected_source != source_sha:
             raise ValueError(f"Frozen λ source manifest changed: {source_path}")

@@ -14,7 +14,7 @@ from splendor.native_policy import _extension
 ROOT = Path(__file__).resolve().parents[1]
 RUN = "lambda161924_fpu_p60k_iteration_20261124"
 CONFIG = Path("configs/entity_attention_v1") / f"{RUN}.json"
-SOURCE = ROOT / "runtime" / RUN / "source_cloud_gpu_defaults"
+SOURCE = ROOT / "runtime" / RUN / "source_cloud_4090d_20261130"
 
 
 def freeze_source():
@@ -52,6 +52,7 @@ def main():
     parser.add_argument("--max-steps-this-session", type=int)
     parser.add_argument("--retained-cache-mib", type=int)
     parser.add_argument("--training-workers", type=int)
+    parser.add_argument("--loader-workers", type=int)
     parser.add_argument("--validation-workers", type=int)
     args = parser.parse_args()
     if not args.check:
@@ -83,6 +84,8 @@ def main():
         command.extend(("--retained-cache-mib", str(args.retained_cache_mib)))
     if args.training_workers is not None:
         command.extend(("--training-workers", str(args.training_workers)))
+    if args.loader_workers is not None:
+        command.extend(("--loader-workers", str(args.loader_workers)))
     if args.validation_workers is not None:
         command.extend(("--validation-workers", str(args.validation_workers)))
     os.execve(sys.executable, command, env)

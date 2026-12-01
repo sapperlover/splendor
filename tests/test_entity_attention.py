@@ -86,7 +86,7 @@ def test_set_permutations_and_padding_do_not_change_outputs(batch, model):
 
 
 def test_unknown_reserve_is_valid_and_all_global_fields_survive(batch, model):
-    partition = model.self_indices + model.opponent_indices + model.context_indices
+    partition = torch.cat((model.self_indices, model.opponent_indices, model.context_indices))
     assert sorted(partition) == list(range(batch.global_features.shape[1]))
     unknown = batch.opponent_reserved.clone()
     unknown[:, 0, 0] = 1  # valid=1, known=0
@@ -167,6 +167,36 @@ def test_large_auxiliary_upgrade_preserves_outputs_and_trains_all_shared_blocks(
     with torch.inference_mode():
         for left, right in zip(auxiliary.forward_with_auxiliary(batch), restored.forward_with_auxiliary(batch)):
             torch.testing.assert_close(left, right, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize('hidden,heads,layers,ffn', [(128, 4, 2, 512), (256, 8, 4, 1024)])
+@pytest.mark.parametrize('market_relations', [False, True])
+@pytest.mark.parametrize('value_readout', ['global', 'global_players_market'])
+def test_encoding_buffers_are_nonpersistent_and_strict_load(
+        hidden, heads, layers, ffn, market_relations, value_readout):
+    config = {'architecture': 'entity_attention_v1', 'hidden': hidden, 'heads': heads,
+              'layers': layers, 'ffn_hidden': ffn, 'market_relations': market_relations,
+              'value_readout': value_readout}
+    model = build_actor_critic(config)
+    buffer_names = {'context_indices', 'self_indices', 'opponent_indices',
+                    'market_token_scales', 'market_gold_scale', '_role_types',
+                    '_role_owners', '_role_tiers', '_card_roles', '_base_valid'}
+    named_buffers = dict(model.named_buffers())
+    assert buffer_names <= named_buffers.keys()
+    assert not buffer_names & model.state_dict().keys()
+    build_actor_critic(config).load_state_dict(model.state_dict(), strict=True)
+
+
+def test_wdl_encoding_buffers_are_nonpersistent_and_strict_load():
+    from splendor.value_outcome import EntityAttentionWDL, EntityAttentionWDLConfig
+
+    config = EntityAttentionWDLConfig(hidden=128, heads=4, layers=2, ffn_hidden=512,
+                                      market_relations=True, value_readout='global_players_market')
+    model = build_actor_critic(asdict(config))
+    assert isinstance(model, EntityAttentionWDL)
+    assert not {'context_indices', 'self_indices', 'opponent_indices', 'market_token_scales',
+                'market_gold_scale', '_card_roles'} & model.state_dict().keys()
+    build_actor_critic(asdict(config)).load_state_dict(model.state_dict(), strict=True)
 
 
 def test_offline_keeps_all_rounds_and_original_validation_split(tmp_path):

@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import math
+import os
 import shutil
 import sys
 import time
@@ -41,7 +42,10 @@ class OfflineConfig:
     validation_seed: int = 13120000
     validation_positions: int = 4096
     replay_cache_bytes: int = 4 * 1024**3
+    validation_cache_bytes: int = 256 * 1024**2
     training_workers: int = 4
+    loader_workers: int | None = None
+    compile_training: bool = False
     games_per_round: int | None = None
     full_validation_at_end: bool = True
     learner: LearnerConfig = field(default_factory=lambda: LearnerConfig(checkpoint_every_steps=1000))
@@ -49,13 +53,17 @@ class OfflineConfig:
     def __post_init__(self):
         if not self.rounds or tuple(sorted(set(self.rounds))) != self.rounds or any(r < 0 for r in self.rounds):
             raise ValueError("rounds must be sorted, unique, nonnegative and nonempty")
-        for name in ("max_steps", "validation_positions", "replay_cache_bytes"):
+        for name in ("max_steps", "validation_positions", "replay_cache_bytes", "validation_cache_bytes"):
             if type(getattr(self, name)) is not int or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be a positive integer")
         if self.validation_positions > 4096:
             raise ValueError("fixed validation subset is limited to 4096 positions")
         if type(self.training_workers) is not int or self.training_workers < 0:
             raise ValueError("training_workers must be a nonnegative integer")
+        if self.loader_workers is not None and (type(self.loader_workers) is not int or self.loader_workers <= 0):
+            raise ValueError("loader_workers must be a positive integer")
+        if type(self.compile_training) is not bool:
+            raise ValueError("compile_training must be bool")
         if self.games_per_round is not None and (type(self.games_per_round) is not int or self.games_per_round <= 0):
             raise ValueError("games_per_round must be positive or null")
         if self.learner.max_steps_per_round is not None:
@@ -195,8 +203,16 @@ def _run_offline(config, output, *, resume, max_steps_this_session, replay_cache
     if config_path.exists():
         if not resume:
             raise ValueError("offline run exists; use --resume or a new output")
-        if ({k: v for k, v in read_json(config_path).items() if k != "training_workers"}
-                != {k: v for k, v in frozen_config.items() if k != "training_workers"}):
+        ignored = {"training_workers", "validation_cache_bytes", "loader_workers", "compile_training"}
+        def _strip(raw_cfg):
+            cleaned = {k: v for k, v in raw_cfg.items() if k not in ignored}
+            if isinstance(cleaned.get("learner"), dict):
+                cleaned["learner"] = {
+                    k: v for k, v in cleaned["learner"].items()
+                    if k not in ("checkpoint_every_steps", "validation_batch_size")
+                }
+            return cleaned
+        if _strip(read_json(config_path)) != _strip(frozen_config):
             raise ValueError("offline resume requires the identical frozen configuration")
         dataset = read_json(data_path)
         for source in dataset["sources"]:
@@ -232,32 +248,44 @@ def _run_offline(config, output, *, resume, max_steps_this_session, replay_cache
     prefetch = None
     if config.training_workers:
         from .training_prefetch import SharedReadonlyPrefetch
+        resolved_loaders = (
+            config.loader_workers
+            if config.loader_workers is not None
+            else (min(12, max(config.training_workers, (os.cpu_count() or config.training_workers) // 2))
+                  if len(index.split_games("train")) >= 1000 else config.training_workers)
+        )
         prefetch = SharedReadonlyPrefetch(index,
             lambda rng: draw_training_batch(pool, None, rng, config.learner), config.training_workers,
-            progress=lambda row: print("共享训练缓存 " + json.dumps(row, ensure_ascii=False), flush=True))
+            progress=lambda row: print("共享训练缓存 " + json.dumps(row, ensure_ascii=False), flush=True),
+            loader_workers=resolved_loaders)
         cleanup.callback(prefetch.close)
         write_json(output / "prefetch_progress.json", {"status": "ready", "workers": config.training_workers,
+            "loader_workers": resolved_loaders,
+            "loader_worker_pids": list(prefetch.loader_worker_pids),
             "worker_pids": list(prefetch.train_worker_pids),
             "payload_bytes": index.cache.bytes, "arena_bytes": prefetch.used_bytes,
             "warmup_seconds": prefetch.warmup_seconds})
         index = copy.copy(index)
-        index.cache = CompactGameCache(256 * 1024**2)
+        index.cache = CompactGameCache(config.validation_cache_bytes)
     checkpoints = output / "checkpoints"
     checkpoints.mkdir(exist_ok=True)
     steps = sorted(checkpoints.glob("step-*.pt"))
     if resume and steps:
         learner = AlphazeroLearner.resume(steps[-1], config.learner, replay_identity=identity,
-                                          round_index=0, round_steps_target=config.max_steps)
+                                          round_index=0, round_steps_target=config.max_steps,
+                                          compile_training=config.compile_training)
         payload = load_alphazero_checkpoint(steps[-1])
         if payload.model_config != asdict(model_config_from_dict(config.model_config)):
             raise ValueError("offline checkpoint architecture disagrees with configuration")
     elif resume and (checkpoints / "initial.pt").exists():
         learner = AlphazeroLearner.resume(checkpoints / "initial.pt", config.learner, replay_identity=identity,
-                                          round_index=0, round_steps_target=config.max_steps)
+                                          round_index=0, round_steps_target=config.max_steps,
+                                          compile_training=config.compile_training)
     else:
         torch.manual_seed(config.initialization_seed)
         learner = AlphazeroLearner(build_actor_critic(config.model_config), config.learner,
-                                  sampling_rng=DeterministicRng(config.sampling_seed))
+                                  sampling_rng=DeterministicRng(config.sampling_seed),
+                                  compile_training=config.compile_training)
         learner.replay_identity = identity
         learner.round_steps_target = config.max_steps
         learner.parent_checkpoint = {"kind": "random_initialization", "seed": config.initialization_seed,

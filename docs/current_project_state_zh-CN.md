@@ -1,10 +1,18 @@
 # 当前项目状态
 
+2026-11-30，发布[云端 4090 D 执行预设](guides/cloud_4090d_zh-CN.md)。采集和搜索均为 W12／2,000 活跃局，分别等待 5／1 ms。在线轮末 greedy 用 CPU12，独立 greedy 默认 CPU8、可选 GPU eager W14。λ 在线启动器改用 `source_cloud_4090d_20261130`，解码默认 12 worker；训练侧已改为单块 pinned packed H2D、value 状态精简 collate 与共享编码，新增 60k 与 104k 离线重训预设。
+
+2026-11-30，256×4 最新 100k 离线目标收尾：云端池已冻结（100,000 局，0 基 95–104），正式 `plan.json` 已 prepared，`steps_target=337990`；正式训练未启动，无 training checkpoint 或 λ targets。云端发布目录为 `/home/u2023212739/splendor-releases/20261130-83a294a-large256`。实际缓存、split、回归和 6 GiB 主机限制见[云端命令与状态](guides/cloud_4090d_zh-CN.md#2564-最新-100k-离线目标)。
+
+2026-11-27 的历史 λ 在线发布使用 `source_cloud_panel_resume_20261127`，`--check --loader-workers 8` 可核对解码进程数。已准备的 CPU greedy 面板在模板切换后仍按冻结配置补齐缺失 pair。[启动与恢复](guides/value_outcome_zh-CN.md#λ161924-与-fpu-的-60k-分支)
+
+2026-11-26，面向云端整卡进一步补齐自迭代、批量评测与离线训练执行优化：在线与日常 greedy 切到 `native_cuda_pool`（`NativeGreedyPolicy`，零搜索），当时的云端评测 A 使用 W14／4,000 活跃局上限／1 ms 等待，并消除 `save_summary()` 的全目录重读（改为内存增量汇总、默认每 200 pair 落盘）与逐局阻塞 `os.fsync`；训练侧接入 CUDA pinned async H2D、单步与全量验证 GPU→CPU 单次同步回读、可选 `compile_training`、`validation_cache_mib=2048`（2 GiB）验证缓存扩容，以及独立的预热 `loader_workers` 与并行 λ 标签生成。以上均已完成本机回归与有限 CUDA 验证，未启动正式长训或棋力评测；历史已冻结实验的快照与配置保持原样。[评测指南](guides/evaluation_zh-CN.md)、[离线执行默认](guides/offline_execution_zh-CN.md)
+
 2026-11-26，混合预算自迭代采集遇到回合上限时，自动记录失败轨迹并用可复现的新开局种子补同一局，达到自然终局后入池。[采集恢复与记录位置](guides/value_outcome_zh-CN.md#λ161924-与-fpu-的-60k-分支)
 
 新建日常和在线评测默认面向云端整卡，搜索 A 为 W12/A2000/B500/1 ms。日常评测与 λ 在线入口默认各用 4 个 Inductor 编译线程，共享 `runtime/torchinductor_cache`。本机手动配置见[评测指南](guides/evaluation_zh-CN.md#本机独立评测)。
 
-2026-11-26，λ161924＋FPU 在线入口接入候选桶对齐 shm 写入、C++ 整段 gather/dispatch、并行 NPZ 校验复用、4-worker 训练预取及跨轮 `memfd` 增量保留。当前采集为 W14/A2000、B桶 `[64,128,256,500]`，训练默认 4 worker + `retained_cache_bytes=16 GiB`，轮间零拷贝保留（或按较小限额压缩到紧凑 `memfd`），下一轮直接内存复用存活 Train 局并仅由 4 loader 增量解码新局，结束后终止预取池。解码或预取 worker 异常退出会释放资源并报错，轮间切到串行会在采集前关闭旧共享映射。自第四轮起每轮训练 4,000 步、学习率 `2e-5`，对原 R37 跑 greedy 1,000 pair 和双方 FPU S128N1（各总 128）1,000 pair。以上只完成本机实现和正确性验证，未启动正式性能或棋力评测。[命令与恢复](guides/value_outcome_zh-CN.md#λ161924-与-fpu-的-60k-分支)
+2026-11-26，λ161924＋FPU 在线入口接入候选桶对齐 shm 写入、C++ 整段 gather/dispatch、并行 NPZ 校验复用、4-worker 训练预取及跨轮 `memfd` 增量保留。当时采集为 W14/A2000、B桶 `[64,128,256,500]`，训练默认 4 worker + `retained_cache_bytes=16 GiB`，轮间零拷贝保留（或按较小限额压缩到紧凑 `memfd`），下一轮直接内存复用存活 Train 局并仅由 4 loader 增量解码新局，结束后终止预取池。解码或预取 worker 异常退出会释放资源并报错，轮间切到串行会在采集前关闭旧共享映射。自第四轮起每轮训练 4,000 步、学习率 `2e-5`，对原 R37 跑 greedy 1,000 pair 和双方 FPU S128N1（各总 128）1,000 pair。以上只完成本机实现和正确性验证，未启动正式性能或棋力评测。[命令与恢复](guides/value_outcome_zh-CN.md#λ161924-与-fpu-的-60k-分支)
 
 2026-11-25已核对新λ在线分支前三轮的模型身份：第一轮实际使用final为本段10000／累计171924，第三轮实际使用final为本段10000／累计191924，均与下一轮采集教师一致；第三轮3000步为累计184924。已准备[第三轮final分别对λ161924／第一轮final／同轮3000步的三个脚本](../artifacts/lambda_online_r3_comparisons_20261125/README.md)，每组2000pair，按用户最终要求双方均FPU0.3／c_puct1.0、S128N1（各总128）。29项回归与CPU根验证通过；只准备命令，现有在线任务保持原样。下方11-24“尚未启动”是当时准备状态。
 

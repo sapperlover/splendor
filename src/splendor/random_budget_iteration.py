@@ -61,6 +61,7 @@ class Config:
     cache_bytes: int = 8 * 1024**3
     retained_cache_bytes: int = 0
     training_workers: int = 0
+    loader_workers: int | None = None
     validation_workers: int = 1
     validation_positions: int = 2048
     validation_seed: int = 36840000
@@ -106,6 +107,8 @@ class Config:
             raise ValueError("retained_cache_bytes must be in [0, cache_bytes]")
         if type(self.training_workers) is not int or self.training_workers < 0:
             raise ValueError("training_workers must be a nonnegative integer")
+        if self.loader_workers is not None and (type(self.loader_workers) is not int or self.loader_workers <= 0):
+            raise ValueError("loader_workers must be a positive integer")
         if (not 0 < self.historical_policy_fraction <= 1 or self.validation_positions > 4096
                 or self.new_games_per_round > self.replay_max_games):
             raise ValueError("invalid historical policy fraction, validation size or replay capacity")
@@ -148,6 +151,8 @@ class Config:
             raw.pop("retained_cache_bytes")
         if not self.training_workers:
             raw.pop("training_workers")
+        if self.loader_workers is None:
+            raw.pop("loader_workers")
         if self.validation_workers == 1:
             raw.pop("validation_workers")
         return raw
@@ -242,6 +247,7 @@ def check(config):
         "learning_rate": config.learner.learning_rate,
         "retained_cache_bytes": config.retained_cache_bytes, "validation_workers": config.validation_workers,
         "training_workers": config.training_workers,
+        **({"loader_workers": config.loader_workers} if config.loader_workers is not None else {}),
         "historical_policy_fraction": config.historical_policy_fraction,
         "first_new_policy_fraction": first_new_policy_fraction,
         **({"first_evicted_history_games": first_evicted_history_games} if config.initial_history_eviction else {}),
@@ -370,8 +376,9 @@ def _fixed_collection_config(raw):
 
 def _algorithm_config(raw):
     values = json.loads(json.dumps(raw))
-    # Scheduled diagnostic nodes are saved separately from periodic recovery.
+    # Scheduled diagnostic nodes and validation batching do not change updates.
     values["learner"].pop("checkpoint_every_steps")
+    values["learner"].pop("validation_batch_size", None)
     values.pop("encoder_grad_norm_every_steps", None)
     # A fixed diagnostic panel changes neither replay nor learner updates.
     # Its immutable identity is checked separately in FixedHoldout.
@@ -380,15 +387,19 @@ def _algorithm_config(raw):
     values.pop("retained_cache_bytes", None)
     values.pop("validation_workers", None)
     values.pop("training_workers", None)
+    values.pop("loader_workers", None)
     values["selfplay"] = _fixed_collection_config(raw["selfplay"])
     # Evaluation size and inference execution do not alter the learner/replay.
     # Each prepared panel keeps its own immutable configuration when resumed.
-    search = values.get("search_evaluation")
-    if search is not None:
-        search.pop("pairs", None)
-        search.pop("execution", None)
-        for name in ("policy_a", "policy_b"):
-            search[name].pop("inference", None)
+    for section_name in ("greedy_evaluation", "search_evaluation"):
+        section = values.get(section_name)
+        if section is not None:
+            section.pop("pairs", None)
+            section.pop("device", None)
+            section.pop("workers", None)
+            section.pop("execution", None)
+            for name in ("policy_a", "policy_b"):
+                section[name].pop("inference", None)
     return values
 
 
@@ -615,7 +626,8 @@ def _run_rounds(
                         raise ValueError("Previous round λ manifest changed")
                     previous_sources = {row["path"]: row["sha256"] for row in read_json(previous_path)["sources"]}
             archive_targets, target_manifest = prepare_round_targets(output / "lambda_targets", target_path,
-                snapshot, lam=config.outcome_lambda, collection_round=data_round, previous_sources=previous_sources)
+                snapshot, lam=config.outcome_lambda, collection_round=data_round,
+                previous_sources=previous_sources, workers=config.validation_workers)
             target_digest = _digest(target_manifest)
             identity.update(outcome_targets_digest=target_digest,
                 digest=_digest({"snapshot": snapshot["digest"], "outcome_targets": target_digest}))
@@ -684,13 +696,20 @@ def _run_rounds(
                         prefetch_step, new_games, len(active), original_keys)
 
                 previous_arena, retained_arena[0] = retained_arena[0], None
+                loader_workers = (
+                    config.loader_workers
+                    if config.loader_workers is not None
+                    else (max(config.training_workers, config.validation_workers)
+                          if len(train_games) >= 1000 else config.training_workers)
+                )
                 prefetch = SharedReadonlyPrefetch(
                     index,
                     draw_prefetch_batch,
                     config.training_workers,
                     progress=lambda row: _emit("prefetch_load", iteration=r+1, **row),
                     reuse_cached=True,
-                    retained_arena=previous_arena)
+                    retained_arena=previous_arena,
+                    loader_workers=loader_workers)
                 prefetch_info = {
                     "workers": config.training_workers,
                     "loader_worker_pids": list(prefetch.loader_worker_pids),
@@ -798,6 +817,7 @@ def main():
     parser.add_argument("--round-plan-from", type=int, help="first round for an explicit training/search schedule change")
     parser.add_argument("--retained-cache-mib", type=int, help="cap for the warm replay cache between rounds")
     parser.add_argument("--training-workers", type=int, help="shared readonly prefetch workers for training (0 = serial)")
+    parser.add_argument("--loader-workers", type=int, help="parallel replay decode workers during prefetch warmup")
     parser.add_argument("--validation-workers", type=int, help="parallel archive validation workers")
     args = parser.parse_args()
     if args.round_plan_from is not None and args.round_plan_from <= 0:
@@ -807,6 +827,8 @@ def main():
         execution_overrides["retained_cache_bytes"] = args.retained_cache_mib * 1024**2
     if args.training_workers is not None:
         execution_overrides["training_workers"] = args.training_workers
+    if args.loader_workers is not None:
+        execution_overrides["loader_workers"] = args.loader_workers
     if args.validation_workers is not None:
         execution_overrides["validation_workers"] = args.validation_workers
     config = Config.from_dict(read_json(args.config) | execution_overrides)

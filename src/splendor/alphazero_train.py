@@ -35,7 +35,8 @@ import torch
 from torch import Tensor
 from torch.nn.utils import clip_grad_norm_
 
-from .actor_critic import ActorCritic
+from .actor_critic import (ActorCritic, TorchDecisionBatch, TorchStateBatch, _packed_to_device,
+    concatenate_state_batches, decision_state_batch, tensorize_batch, tensorize_state)
 from .alphazero_checkpoint import (
     load_alphazero_checkpoint, move_optimizer_state, save_alphazero_checkpoint,
 )
@@ -44,7 +45,8 @@ from .opponent_pool import load_frozen_actor_critic_checkpoint
 from .policy_surprise import PolicySurpriseConfig, PolicySurpriseWeighting
 from .rng import DeterministicRng
 from .features import EncodedStateBatch
-from .selfplay_data import SelfPlayBatch, SelfPlaySample, collate_selfplay_samples
+from .selfplay_data import (SelfPlayBatch, SelfPlaySample, ValueBatch,
+                            collate_selfplay_samples, collate_value_samples)
 from .value_auxiliary import ValueAuxiliaryConfig, auxiliary_targets
 from .continuation_auxiliary import (ContinuationAuxiliaryConfig, continuation_targets,
     continuation_loss_sums, continuation_loss, continuation_metrics, continuation_gradient_tasks, continuation_config_identity)
@@ -75,20 +77,27 @@ def encoder_gradient_metrics(parameters, tasks):
 
 def _cpu_scalar_sums(sums):
     """Read detached scalar sums with one device-to-host synchronization."""
-    return dict(zip(sums, torch.stack([value.detach() for value in sums.values()]).cpu().tolist()))
+    return dict(zip(sums, torch.stack([
+        torch.as_tensor(value).detach() for value in sums.values()
+    ]).cpu().tolist()))
 
 
-def label_statistics(batch: SelfPlayBatch) -> dict[str, float | int]:
+def label_statistics(batch: SelfPlayBatch | ValueBatch) -> dict[str, float | int]:
     """CPU label-only statistics; no RNG, model call or CUDA synchronization."""
-    targets = np.where(batch.decisions.candidate_mask, batch.policy_targets, 0).astype(np.float64)
-    logs = np.zeros_like(targets)
-    np.log(targets, out=logs, where=targets > 0)
-    weights = batch.policy_weights.astype(np.float64)
+    if isinstance(batch, ValueBatch):
+        target_entropy_sum, policy_positions = 0.0, 0
+    else:
+        targets = np.where(batch.decisions.candidate_mask, batch.policy_targets, 0).astype(np.float64)
+        logs = np.zeros_like(targets)
+        np.log(targets, out=logs, where=targets > 0)
+        weights = batch.policy_weights.astype(np.float64)
+        target_entropy_sum = float(np.sum(-targets * logs * weights[:, None]))
+        policy_positions = int(np.count_nonzero(weights))
     values = batch.value_targets.astype(np.float64)
     value_weights = batch.value_weights.astype(np.float64)
     return {
-        "target_entropy_sum": float(np.sum(-targets * logs * weights[:, None])),
-        "policy_positions": int(np.count_nonzero(weights)),
+        "target_entropy_sum": target_entropy_sum,
+        "policy_positions": policy_positions,
         "value_positions": int(np.count_nonzero(value_weights)),
         "value_target_sum": float(np.sum(values * value_weights)),
         "value_target_sq_sum": float(np.sum(values ** 2 * value_weights)),
@@ -275,13 +284,20 @@ def collate_training_samples(samples: Sequence[SelfPlaySample]) -> SelfPlayBatch
 
 
 def _torch_batch(batch: SelfPlayBatch, device: torch.device) -> dict[str, Tensor]:
-    return {
-        "candidate_mask": torch.as_tensor(batch.decisions.candidate_mask, device=device),
-        "policy_targets": torch.as_tensor(batch.policy_targets, device=device),
-        "policy_weights": torch.as_tensor(batch.policy_weights, device=device),
-        "value_targets": torch.as_tensor(batch.value_targets, device=device),
-        "value_weights": torch.as_tensor(batch.value_weights, device=device),
-    }
+    return _packed_to_device({
+        "candidate_mask": batch.decisions.candidate_mask,
+        "policy_targets": batch.policy_targets,
+        "policy_weights": batch.policy_weights,
+        "value_targets": batch.value_targets,
+        "value_weights": batch.value_weights,
+    }, device)
+
+
+def _torch_value_batch(batch: ValueBatch | SelfPlayBatch, device: torch.device) -> dict[str, Tensor]:
+    return _packed_to_device({
+        "value_targets": batch.value_targets,
+        "value_weights": batch.value_weights,
+    }, device)
 
 
 def resolve_learner_device(name: str) -> torch.device:
@@ -303,12 +319,21 @@ class AlphazeroLearner:
         config: LearnerConfig,
         *,
         sampling_rng: DeterministicRng,
+        compile_training: bool = False,
     ) -> None:
         self.config = config
         self.device = resolve_learner_device(config.device)
         self.model = model.to(self.device)
         self.model.train()
         self.model.requires_grad_(True)
+        self.compile_training = bool(compile_training and self.device.type == "cuda")
+        self._compiled_policy_fn = None
+        self._compiled_value_fn = None
+        self._compiled_wdl_fn = None
+        self._compiled_joint_fn = None
+        self._compiled_joint_wdl_fn = None
+        if self.compile_training:
+            self._init_compiled_training()
         self.optimizer = torch.optim.AdamW(
             self.model.parameters(),
             lr=config.learning_rate,
@@ -321,6 +346,104 @@ class AlphazeroLearner:
         self.round_steps_target = 0
         self.replay_identity: dict[str, Any] = {}
         self.parent_checkpoint: dict[str, Any] = {}
+
+    def _init_compiled_training(self) -> None:
+        model = self.model
+        decision_fields = tuple(
+            name for name in TorchDecisionBatch.__dataclass_fields__ if name != "feature_schema_version"
+        )
+        state_fields = tuple(
+            name for name in TorchStateBatch.__dataclass_fields__ if name != "feature_schema_version"
+        )
+        schema_version = model.config.feature_schema_version
+
+        def policy_fn(*args: Tensor) -> Tensor:
+            return model.policy_logits(TorchDecisionBatch(schema_version, *args))
+
+        def value_fn(*args: Tensor) -> Tensor:
+            return model.value_from_state(TorchStateBatch(schema_version, *args))
+
+        self._compiled_policy_fn = torch.compile(policy_fn, dynamic=True)
+        self._compiled_value_fn = torch.compile(value_fn)
+        self._decision_fields = decision_fields
+        self._state_fields = state_fields
+
+        def joint_fn(*args):
+            split = args[-1]
+            prepared = TorchDecisionBatch(schema_version, *args[:len(decision_fields)])
+            value_state = TorchStateBatch(schema_version, *args[len(decision_fields):-1])
+            state = model.encode_state(concatenate_state_batches(
+                decision_state_batch(prepared), value_state))
+            policy_state = (state[0][:split], state[1][:split])
+            value_state = (state[0][split:], state[1][split:])
+            return model._actor_logits(prepared, policy_state), model.critic(value_state).squeeze(-1)
+
+        self._compiled_joint_fn = torch.compile(joint_fn, dynamic=True)
+        if hasattr(model, "wdl_logits_from_state"):
+            def wdl_fn(*args: Tensor) -> Tensor:
+                return model.wdl_logits_from_state(TorchStateBatch(schema_version, *args))
+            self._compiled_wdl_fn = torch.compile(wdl_fn)
+
+            def joint_wdl_fn(*args):
+                split = args[-1]
+                prepared = TorchDecisionBatch(schema_version, *args[:len(decision_fields)])
+                value_state = TorchStateBatch(schema_version, *args[len(decision_fields):-1])
+                state = model.encode_state(concatenate_state_batches(
+                    decision_state_batch(prepared), value_state))
+                policy_state = (state[0][:split], state[1][:split])
+                value_state = (state[0][split:], state[1][split:])
+                return model._actor_logits(prepared, policy_state), model.critic.logits(value_state)
+
+            self._compiled_joint_wdl_fn = torch.compile(joint_wdl_fn, dynamic=True)
+
+    def _forward_policy_logits(self, decisions: Any) -> Tensor:
+        if self._compiled_policy_fn is None:
+            return self.model.policy_logits(decisions)
+        tb = decisions if isinstance(decisions, TorchDecisionBatch) else tensorize_batch(decisions, device=self.device)
+        return self._compiled_policy_fn(*(getattr(tb, name) for name in self._decision_fields))
+
+    def _forward_value_from_state(self, state_batch: Any) -> Tensor:
+        if self._compiled_value_fn is None:
+            return self.model.value_from_state(state_batch)
+        ts = state_batch if isinstance(state_batch, TorchStateBatch) else tensorize_state(state_batch, device=self.device)
+        return self._compiled_value_fn(*(getattr(ts, name) for name in self._state_fields))
+
+    def _forward_wdl_logits_from_state(self, state_batch: Any) -> Tensor:
+        if self._compiled_wdl_fn is None:
+            return self.model.wdl_logits_from_state(state_batch)
+        ts = state_batch if isinstance(state_batch, TorchStateBatch) else tensorize_state(state_batch, device=self.device)
+        return self._compiled_wdl_fn(*(getattr(ts, name) for name in self._state_fields))
+
+    def _supports_joint_value_encoding(self) -> bool:
+        from .entity_attention import EntityAttention
+        from .value_outcome import EntityAttentionWDL
+        return type(self.model) is EntityAttention or type(self.model) is EntityAttentionWDL
+
+    def _prepare_value_state(self, batch: Any) -> TorchStateBatch:
+        state = decision_state_batch(batch)
+        prepared = (tensorize_state(state, device=self.device)
+                    if not isinstance(state, TorchStateBatch) else state.to(self.device))
+        if prepared.feature_schema_version != self.model.config.feature_schema_version:
+            raise ValueError("value batch feature schema version does not match model configuration")
+        return prepared
+
+    def _forward_policy_and_value(
+        self, decisions: Any, value_decisions: Any, *, wdl: bool = False
+    ) -> tuple[Tensor, Tensor]:
+        prepared = self.model._prepare(decisions)
+        value_state = self._prepare_value_state(value_decisions)
+        split = prepared.global_features.shape[0]
+        if self._compiled_joint_fn is not None:
+            fn = self._compiled_joint_wdl_fn if wdl else self._compiled_joint_fn
+            return fn(*(getattr(prepared, name) for name in self._decision_fields),
+                      *(getattr(value_state, name) for name in self._state_fields), split)
+        state = self.model.encode_state(concatenate_state_batches(
+            decision_state_batch(prepared), value_state))
+        policy_state = (state[0][:split], state[1][:split])
+        value_state = (state[0][split:], state[1][split:])
+        value = (self.model.critic.logits(value_state) if wdl
+                 else self.model.critic(value_state).squeeze(-1))
+        return self.model._actor_logits(prepared, policy_state), value
 
     @classmethod
     def warm_start(
@@ -353,15 +476,17 @@ class AlphazeroLearner:
         replay_identity: Mapping[str, Any],
         round_index: int,
         round_steps_target: int,
+        compile_training: bool = False,
     ) -> AlphazeroLearner:
         """Restore parameters, optimizer, RNG and progress from one checkpoint."""
 
         resolve_learner_device(config.device)
         payload = load_alphazero_checkpoint(checkpoint, device=config.device)
         saved_config, requested_config = dict(payload.learner_config), asdict(config)
-        # Storage cadence can change across a resume without changing updates.
-        saved_config.pop("checkpoint_every_steps")
-        requested_config.pop("checkpoint_every_steps")
+        # Storage cadence and validation batching can change across a resume without changing updates.
+        for execution_field in ("checkpoint_every_steps", "validation_batch_size"):
+            saved_config.pop(execution_field, None)
+            requested_config.pop(execution_field, None)
         if saved_config != requested_config:
             raise ValueError("checkpoint learner configuration does not match this loop")
         if payload.replay_identity.get("digest") != replay_identity.get("digest"):
@@ -371,7 +496,12 @@ class AlphazeroLearner:
         if payload.round_steps_target != round_steps_target:
             raise ValueError("checkpoint step target does not match this round")
         model = payload.build_model(device=config.device)
-        learner = cls(model, config, sampling_rng=DeterministicRng.restore(payload.sampling_rng_state))
+        learner = cls(
+            model,
+            config,
+            sampling_rng=DeterministicRng.restore(payload.sampling_rng_state),
+            compile_training=compile_training,
+        )
         learner.optimizer.load_state_dict(payload.optimizer_state_dict)
         move_optimizer_state(learner.optimizer, learner.device)
         learner.round_index = payload.round_index
@@ -444,7 +574,7 @@ class AlphazeroLearner:
 
     def train_step(
         self, batch: SelfPlayBatch, *, references: Sequence[ReplayReference],
-        value_batch: SelfPlayBatch | None = None,
+        value_batch: ValueBatch | SelfPlayBatch | None = None,
         value_auxiliary: ValueAuxiliaryConfig | None = None,
         auxiliary_labels: tuple[np.ndarray, np.ndarray] | None = None,
         progress_auxiliary: ProgressAuxiliaryConfig | None = None,
@@ -473,6 +603,8 @@ class AlphazeroLearner:
             raise ValueError("continuation supervision requires separate value samples and no legacy auxiliaries")
         if record_encoder_grad_norms and continuation_auxiliary is None:
             raise ValueError("encoder task diagnostics require continuation supervision")
+        joint_value = (value_batch is not None and continuation_auxiliary is None
+                       and progress_auxiliary is None and self._supports_joint_value_encoding())
         if value_auxiliary is not None:
             if value_batch is not None:
                 raise ValueError("auxiliary offline fitting requires one shared minibatch")
@@ -480,14 +612,17 @@ class AlphazeroLearner:
                 raise ValueError("score head and auxiliary loss configuration disagree")
             logits, values, score_prediction, turns_prediction = self.model.forward_with_auxiliary(batch.decisions)
         elif value_batch is not None:
-            logits = self.model.policy_logits(batch.decisions)
-            # This value term is replaced by the separate batch below.
-            values = torch.zeros_like(tensors["value_targets"])
+            if joint_value:
+                logits, values = self._forward_policy_and_value(batch.decisions, value_batch.decisions)
+            else:
+                logits = self._forward_policy_logits(batch.decisions)
+                # This value term is replaced by the separate batch below.
+                values = torch.zeros_like(tensors["value_targets"])
         else:
             logits, values = self.model(batch.decisions)
         terms = alphazero_loss_sums(
             logits,
-            values,
+            (torch.zeros_like(tensors["value_targets"]) if value_batch is not None else values),
             candidate_mask=tensors["candidate_mask"],
             policy_targets=tensors["policy_targets"],
             value_targets=tensors["value_targets"],
@@ -495,16 +630,14 @@ class AlphazeroLearner:
             value_weights=tensors["value_weights"],
         )
         if value_batch is not None:
-            value_tensors = {name: torch.as_tensor(getattr(value_batch, name), device=self.device)
-                             for name in ("value_targets", "value_weights")}
-            state_batch = EncodedStateBatch(**{name: getattr(value_batch.decisions, name)
-                for name in EncodedStateBatch.__dataclass_fields__})
+            value_tensors = _torch_value_batch(value_batch, self.device)
+            state_batch = decision_state_batch(value_batch.decisions)
             if continuation_auxiliary is not None:
                 values, continuation_predictions = self.model.value_with_continuation_from_state(state_batch)
             elif progress_auxiliary is not None:
                 values, progress_logits = self.model.value_with_progress_from_state(state_batch)
-            else:
-                values = self.model.value_from_state(state_batch)
+            elif not joint_value:
+                values = self._forward_value_from_state(state_batch)
             terms = AlphazeroLossSums(
                 terms.policy_ce_sum, terms.policy_weight_sum,
                 ((values - value_tensors["value_targets"]) ** 2 * value_tensors["value_weights"]).sum(),
@@ -549,26 +682,43 @@ class AlphazeroLearner:
             & torch.isfinite(terms.policy_loss)
             & torch.isfinite(terms.value_loss)
         )
-        if not bool(finite):
+        if record_encoder_grad_norms:
+            encoder_parameters = self.model.shared_encoder_parameters()
+            auxiliary_metrics.update(encoder_gradient_metrics(encoder_parameters, gradient_tasks))
+        total.backward()
+        grad_norm_tensor = clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+        names = ("policy_loss", "value_loss", "total_loss", "policy_entropy", "policy_weight_sum",
+                 "value_weight_sum", "policy_ce_sum", "value_sq_sum", "entropy_sum")
+        scalar_tensors = dict(zip(names, (terms.policy_loss, terms.value_loss, total, terms.entropy,
+                               terms.policy_weight_sum, terms.value_weight_sum, terms.policy_ce_sum,
+                               terms.value_sq_sum, terms.entropy_sum)))
+        readback_tensors = {
+            "_finite_forward": finite.to(dtype=torch.float32),
+            "_grad_norm": grad_norm_tensor,
+            **scalar_tensors,
+            **(auxiliary_sums or {}),
+        }
+        if record_encoder_grad_norms:
+            readback_tensors["_encoder_grad_norm_total"] = _gradient_l2_norm(
+                (parameter.grad for parameter in encoder_parameters), encoder_parameters[0]
+            )
+        scalars = _cpu_scalar_sums(readback_tensors)
+        finite_ok = bool(scalars.pop("_finite_forward"))
+        grad_norm = float(scalars.pop("_grad_norm"))
+        if record_encoder_grad_norms:
+            auxiliary_metrics["encoder_grad_norm_total"] = float(scalars.pop("_encoder_grad_norm_total"))
+        if not finite_ok:
             raise NonFiniteTrainingError(
                 f"nonfinite learner output at round {self.round_index} step {self.round_train_step}",
                 details={
                     "round_index": self.round_index,
                     "round_train_step": self.round_train_step,
                     "total_train_step": self.total_train_step,
-                    "policy_loss": float(terms.policy_loss),
-                    "value_loss": float(terms.value_loss),
+                    "policy_loss": float(scalars["policy_loss"]),
+                    "value_loss": float(scalars["value_loss"]),
                     "references": [reference.to_dict() for reference in references],
                 },
             )
-        if record_encoder_grad_norms:
-            encoder_parameters = self.model.shared_encoder_parameters()
-            auxiliary_metrics.update(encoder_gradient_metrics(encoder_parameters, gradient_tasks))
-        total.backward()
-        if record_encoder_grad_norms:
-            auxiliary_metrics["encoder_grad_norm_total"] = float(_gradient_l2_norm(
-                (parameter.grad for parameter in encoder_parameters), encoder_parameters[0]))
-        grad_norm = float(clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm))
         if not math.isfinite(grad_norm):
             raise NonFiniteTrainingError(
                 f"nonfinite gradient norm at round {self.round_index} step {self.round_train_step}",
@@ -583,12 +733,6 @@ class AlphazeroLearner:
         self.optimizer.step()
         self.round_train_step += 1
         self.total_train_step += 1
-        names = ("policy_loss", "value_loss", "total_loss", "policy_entropy", "policy_weight_sum",
-                 "value_weight_sum", "policy_ce_sum", "value_sq_sum", "entropy_sum")
-        scalar_tensors = dict(zip(names, (terms.policy_loss, terms.value_loss, total, terms.entropy,
-                               terms.policy_weight_sum, terms.value_weight_sum, terms.policy_ce_sum,
-                               terms.value_sq_sum, terms.entropy_sum)))
-        scalars = _cpu_scalar_sums(scalar_tensors | (auxiliary_sums or {}))
         if continuation_auxiliary is not None:
             auxiliary_metrics.update(continuation_metrics(scalars, continuation_auxiliary))
         if progress_auxiliary is not None:
@@ -622,7 +766,7 @@ class AlphazeroLearner:
         return record
 
     def train_split_step(
-        self, policy_batch: SelfPlayBatch, value_batch: SelfPlayBatch, *,
+        self, policy_batch: SelfPlayBatch, value_batch: ValueBatch | SelfPlayBatch, *,
         references: Sequence[ReplayReference], policy_max_grad_norm: float,
         value_max_grad_norm: float,
     ) -> dict[str, Any]:
@@ -637,14 +781,14 @@ class AlphazeroLearner:
             if not math.isfinite(norm) or norm <= 0:
                 raise ValueError("split gradient limits must be finite and positive")
         p = _torch_batch(policy_batch, self.device)
-        v = _torch_batch(value_batch, self.device)
+        v = _torch_value_batch(value_batch, self.device)
         self.model.train()
         prepared = self.model._prepare(policy_batch.decisions)
         logits = self.model._actor_logits(prepared, self.model.encode_state(prepared))
         # No trunk graph is needed for the value-only batch. Detach is explicit
         # at the value head boundary; inference forward remains unchanged.
         with torch.no_grad():
-            state = self.model.encode_state(self.model._prepare(value_batch.decisions))
+            state = self.model.encode_state(self._prepare_value_state(value_batch.decisions))
         values = self.model.critic((state[0].detach(), state[1])).squeeze(-1)
         policy_terms = alphazero_loss_sums(
             logits, torch.zeros_like(p["value_targets"]),
@@ -721,6 +865,14 @@ class AlphazeroLearner:
             "value_target_sum": 0.0,
             "value_target_sq_sum": 0.0,
         }
+        gpu_sum_names = (
+            "policy_ce_sum",
+            "policy_weight_sum",
+            "value_sq_sum",
+            "value_weight_sum",
+            "entropy_sum",
+        )
+        gpu_sums = {name: torch.zeros((), dtype=torch.float64, device=self.device) for name in gpu_sum_names}
         with torch.inference_mode():
             for start in range(0, len(samples), self.config.validation_batch_size):
                 chunk = samples[start : start + self.config.validation_batch_size]
@@ -736,14 +888,12 @@ class AlphazeroLearner:
                     policy_weights=tensors["policy_weights"],
                     value_weights=tensors["value_weights"],
                 )
-                totals["policy_ce_sum"] += float(terms.policy_ce_sum)
-                totals["policy_weight_sum"] += float(terms.policy_weight_sum)
-                totals["value_sq_sum"] += float(terms.value_sq_sum)
-                totals["value_weight_sum"] += float(terms.value_weight_sum)
-                totals["entropy_sum"] += float(terms.entropy_sum)
+                for name in gpu_sum_names:
+                    gpu_sums[name] += getattr(terms, name).to(dtype=torch.float64)
                 totals["positions"] += len(chunk)
                 for name, scalar in label_statistics(batch).items():
                     totals[name] += scalar
+        totals.update(_cpu_scalar_sums(gpu_sums))
         self.model.train(was_training)
         return {"available": True, **totals, **metric_ratios(totals)}
 
@@ -890,7 +1040,7 @@ def run_training_round(
         weighting_stats = None
         if batch_prefetch is None:
             batch = collate_training_samples(drawn.samples)
-            value_batch = (collate_training_samples(drawn.value_samples)
+            value_batch = (collate_value_samples(drawn.value_samples)
                            if drawn.value_samples is not None else None)
         if weighter is not None:
             batch, weighting_stats = weighter.apply(batch, drawn.samples, drawn.references[:len(drawn.samples)])

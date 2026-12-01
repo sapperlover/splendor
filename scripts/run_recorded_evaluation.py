@@ -12,9 +12,10 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--progress-every", type=int, default=10)
+    parser.add_argument("--summary-every", type=int, default=200)
     args = parser.parse_args()
-    if args.progress_every <= 0:
-        parser.error("--progress-every must be positive")
+    if args.progress_every <= 0 or args.summary_every <= 0:
+        parser.error("--progress-every and --summary-every must be positive")
     for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ.setdefault(name, "1")
     os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "4")
@@ -42,7 +43,9 @@ def main():
             print(f"{output.stem}: {completed}/{total} pairs 本次新增 {record['new_pairs_this_session']}，{elapsed:.1f}s", flush=True)
     try:
         with recorder.stage("external_anchor_evaluation"):
-            result = run_fixed_evaluation(config, output, resume=args.resume, progress_callback=progress)
+            result = run_fixed_evaluation(
+                config, output, resume=args.resume, summary_every=args.summary_every, progress_callback=progress
+            )
             summary = result.summary
     except BaseException as caught:
         error = caught

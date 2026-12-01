@@ -1,8 +1,8 @@
 # 固定配对评测与结果解释
 
-2026-11-25 起，新自迭代轮末固定做两组各 1,000 pair。先跑 CPU8 的零搜索 greedy，再按配置 A 跑双方 FPU S128N1（每方总 128，`r=0.3`、`c_puct=1.0`）。固定对手由分支配置指定，当前 λ 分支用原 R37。后续配置可复用[在线搜索预设](../../configs/entity_attention_v1/evaluation_online_search_a_fpu_r37.json)，将 `search_evaluation_every_rounds` 设为 `1`。过去每三轮 500 pair 的高预算搜索属于旧在线协议。
+2026-11-25 起，新自迭代轮末做两组各 1,000 pair。先跑零搜索 greedy（当前云端 4090 D 分支配 CPU12），再按配置 A 跑双方 FPU S128N1（每方总 128，`r=0.3`、`c_puct=1.0`）。对手由分支配置指定，当前 λ 分支用原 R37。每轮都跑搜索，`search_evaluation_every_rounds=1`。过去每三轮 500 pair 的高预算面板属于旧在线协议。
 
-新建正式评测统一面向云端独占 GPU。搜索使用云端配置 A，基线面向类似 4090D／16 vCPU 的实例。搜索合批上限为 1 ms，活跃局上限为 2000。当前日常和在线入口共用这套搜索执行参数。[本机独立评测](#本机独立评测)提供一套手动配置。已冻结的历史面板沿用原值。
+云端整卡的日常与在线搜索采用配置 A，默认 12 个搜索 worker、2,000 活跃局上限、1 ms 合批等待。纯 greedy 默认 CPU8，另提供 GPU eager W14 的零搜索预设。评测采用内存增量汇总，默认每 200 pair 写一次摘要，可由 `--summary-every` 调整。每局完成仍加 `flock` 并 `flush` 单行 JSONL。已冻结面板使用原配置。[4090 D 实测依据与大面板参数](cloud_4090d_zh-CN.md) · [本机独立评测](#本机独立评测)
 
 2026-11-25新增[λ第三轮实际使用final的三组模型对照](../../artifacts/lambda_online_r3_comparisons_20261125/README.md)：固定第三轮本段10000步final（累计191924），分别对原λ161924、第一轮实际使用final（累计171924）、第三轮3000步（累计184924）。每组2000pair，双方统一FPU0.3／c_puct1.0、S128N1（各总128）、配置A和共同新seed；独立完整pair恢复，正式评测未启动。
 
@@ -34,7 +34,7 @@ Git保留评测入口、冻结配置、模型／对手SHA、规则指纹、预�
 
 `passed=true` 表示评测工程完成，不表示棋力提升。未完成、异常、工程截断结果不能用于完整面板排名。确定性 policy-cycle 判平属于评测裁决，不是引擎正式终局；只用于固定确定性策略，不自动用于有根噪声/温度采样的采集。DEV 与 FINAL 的区别由预留和选模使用方式决定，单独种子域不自动成为无偏 FINAL 验收。
 
-## 当前采集与评测配置（2026-10-23）
+## 当前采集与评测配置
 
 当前在线分支另有[六轮全量固定留出诊断](../../artifacts/entity_attention_r31_10k_p60k_iteration_20261023/fixed_holdout_20261023/results.md)：首段R32–R37使用R26–R31的2412个原始validation对局，39845个有效policy位置、192218个value位置；此后每六轮自动改用此前六轮留出。每轮0／100／250／500／1000／2000／3000步全量前向，与棋力评测独立；保留原2048位置小面板，但它仅轮内固定、跨轮重抽。实现／回补／恢复说明见下节。
 
@@ -43,9 +43,9 @@ Git保留评测入口、冻结配置、模型／对手SHA、规则指纹、预�
 | 场景 | 规模／节奏 | 策略与设备 | 配置入口 |
 | --- | --- | --- | --- |
 | 在线采集 | 当前 λ 分支每轮 10000 个完整对局 | 单教师自对弈，75% S128N1（总 128）、25% S256N4（总 1024）、CUDA pool | [λ 分支配置](../../configs/entity_attention_v1/lambda161924_fpu_p60k_iteration_20261124.json)的 `selfplay` |
-| 日常greedy | 默认1000 pair／2000局，按需独立执行 | 双方确定性greedy，零搜索，CPU8 worker | [greedy预设](../../configs/entity_attention_v1/evaluation_greedy_r43.json) |
+| 日常greedy | 默认1000 pair／2000局，按需独立执行 | 双方确定性greedy，零搜索，CPU8 | [greedy预设](../../configs/entity_attention_v1/evaluation_greedy_r43.json) |
 | 日常搜索 | 默认500 pair／1000局起步，按需独立执行 | 双方S1024N1（总1024），GPU执行配置A | [搜索A预设](../../configs/entity_attention_v1/evaluation_search_a_r43.json) |
-| 在线 greedy | 每轮结束后，1000 pair | 本轮 final 对固定对手，CPU8 worker，零搜索 | 分支配置的 `greedy_evaluation` |
+| 在线 greedy | 每轮结束后，1000 pair | 本轮 final 对固定对手，CPU12 零搜索 | 分支配置的 `greedy_evaluation` |
 | 在线搜索 | 每轮 greedy 后，1000 pair | 本轮 final 对固定对手，双方 FPU S128N1（各总 128），配置 A | [在线搜索预设](../../configs/entity_attention_v1/evaluation_online_search_a_fpu_r37.json) |
 
 旧 R31 分支的局部第 1 轮对应谱系 R32，第 6 轮对应 R37，旧评测节奏按局部轮号计算。日常预设中的示例候选**固定为 R37**，两个日常模板均以原主线 R43 为例。换候选或对手时先复制到新配置文件，明确修改双方 `checkpoint` 和 `name`，使用新的输出路径。原 R43 训练于 10 贵族时期，当前评测使用 12 贵族。
@@ -86,12 +86,12 @@ conda run --no-capture-output -n splendor env \
 
 ### 云端采集与搜索执行参数
 
-| 字段 | 当前云端在线采集 | 云端日常／在线搜索 A |
+| 字段 | 当前云端在线采集 | 云端日常／在线搜索配置 A |
 | --- | --- | --- |
 | `backend`／推理模式 | `native_cuda_pool`／compiled／native-cudagraph | 相同 |
 | `precision`／`actor_projection` | float32／false | 相同 |
-| `search_workers` | **14** | 12 |
-| `total_active_games` | **2000** | **2000** |
+| `search_workers` | 12 | 12 |
+| `total_active_games` | 2000 | 2000 |
 | `max_batch_size`／`local_microbatch` | 500／128 | 500／128 |
 | `pipeline_slots` | 2 | **2** |
 | `batch_buckets` | **[64,128,256,500]** | **[64,128,256,500]** |
@@ -101,13 +101,15 @@ conda run --no-capture-output -n splendor env \
 | `torch_threads`／`native_transport` | 1／reused | 1／reused |
 | `compile_failure_policy` | fail_fast | fail_fast |
 
-两槽是 owner 流水线，每个 worker 另有两个共享请求槽。GPU pool 外层 `workers=1` 表示单 GPU owner，`search_workers` 控制搜索进程。在线 1000 pair 可占满 2000 个活跃局，日常 500 pair 最多占 1000 个。纯 greedy 用 CPU8 worker，双方均零次搜索。
+两槽是 owner 流水线，每个 worker 另有两个共享请求槽。GPU pool 外层 `workers=1` 表示单 GPU owner，`search_workers` 控制搜索／规则进程。实际活跃局数为配置上限与剩余局数的较小值。可选 GPU eager greedy 执行零搜索根推理，使用 W14、2,000 活跃局、B500、1 ms 等待、候选桶 `[32,48,64]`，`batch_buckets=[]`，省略 `compile_mode`。
 
 `run_recorded_evaluation.py` 与当前 λ 在线启动器缺省使用 `TORCHINDUCTOR_COMPILE_THREADS=4`，编译缓存共用仓库下的 `runtime/torchinductor_cache`。若云端工作目录会随实例销毁，可在启动前把 `TORCHINDUCTOR_CACHE_DIR` 指到挂载的持久盘。容器内确认 `/dev/shm` 有足够空间，云端默认建议分配至少 1 GiB。
 
 采集高预算根噪声比例 0.25，Dirichlet alpha 0.3。低预算关闭根噪声，主 policy 使用高预算有效样本，value 使用全部预算样本。前 10 个完成回合温度 1，之后 0，FP/PTP 关闭。采集使用自身的活跃数和桶列表。当前 λ 分支使用 60k 池、从第 4 轮起 4,000 更新／轮、`lr=2e-5`、policy/value 各 B256 和 16 GiB 按需 compact 缓存。
 
 ### 评测协议与种子
+
+独立的大面板可复制 [GPU eager greedy 预设](../../configs/entity_attention_v1/evaluation_greedy_cloud_eager_r43.json)或搜索预设，填入模型、开局种子和 `pairs`。对 1,000／4,000／10,000 pair 可分别传 `--summary-every 200`／`500`／`1000`，两套 GPU 预设均从 2,000 活跃局起跑。使用独立输出目录；4k／10k 的吞吐需在目标配置验证。
 
 新在线正式搜索双方全程 **S128N1（每世界 128×1，总 128）**，`fpu_reduction=0.3`，`c_puct=1.0`。下表的日常搜索示例仍使用双方 S1024N1（各总 1024）及 `c_puct=1.5`。正式评测均开启强制阶段折叠，每次模拟最多 512 次状态转移，根噪声 0、温度 0、FP/PTP 关闭。greedy 使用根 policy 确定性 argmax。
 
@@ -148,7 +150,7 @@ conda run --no-capture-output -n splendor env PYTHONPATH=src \
 
 结果`execution_stats`记录聚合与逐模型推理行数、物理batch/平均batch、编译/图捕获、GPU峰值显存、worker供给、owner等待/整理/流水线重叠、逐局模拟数等。rule/sidecar时间是多worker累计时间，不能直接除以墙钟当成独占占比。双模型分流仍会拆分供给，也多占图缓存显存；仅短验证通过不能宣称达到采集吞吐。
 
-旧分支的运行时更新允许调整**搜索评测的 pair 数及推理执行参数**。driver 在下一轮边界重读源配置，已有 `search_config.json` 和 `greedy_config.json` 的面板按各自冻结参数恢复。该机制用于执行配置和面板规模的调整。
+driver 在下一轮边界读取请求配置。新准备的轮末面板使用请求参数。已有 `search_config.json` 或 `greedy_config.json` 的面板继续按冻结的设备、进程数、后端和种子表恢复，核对双方模型、策略和共有开局种子后，只补未完整提交的 pair。已有 CPU greedy 面板可以在模板改为 GPU 后继续运行。
 
 当前 λ 在线分支的 4,000 步和新搜索协议通过启动器声明从第 4 轮切换。启动器只在该轮首个训练 checkpoint 前接受这次变更，继续读取本轮原采集清单。前三轮诊断和评测继续绑定各轮的配置。具体命令见[λ 在线恢复](value_outcome_zh-CN.md#在线混合预算自迭代)。
 

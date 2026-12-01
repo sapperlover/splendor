@@ -16,7 +16,7 @@ from splendor.alphazero_checkpoint import load_alphazero_checkpoint
 from splendor.offline_continuation import ContinuationOfflineConfig, prepare_inputs, run
 from splendor.offline_mixed_budget import make_batch_drawer
 from splendor.rng import DeterministicRng
-from splendor.selfplay_data import collate_selfplay_samples
+from splendor.selfplay_data import collate_selfplay_samples, collate_value_samples
 from splendor.training_prefetch import SharedReadonlyPrefetch
 
 
@@ -52,12 +52,55 @@ def test_four_workers_match_batches_and_commit_only_consumed_rng(continuation_po
             drawn, state, batch, value_batch, labels, seconds, pid = prefetch.next()
             assert state == reference_rng.snapshot()
             assert drawn.references == expected.references and pid in pids
-            for actual, samples in [(batch, expected.samples), (value_batch, expected.value_samples)]:
-                wanted = collate_selfplay_samples(samples)
-                np.testing.assert_array_equal(actual.decisions.candidate_features, wanted.decisions.candidate_features)
-                np.testing.assert_array_equal(actual.policy_targets, wanted.policy_targets)
-                np.testing.assert_array_equal(actual.value_targets, wanted.value_targets)
+            wanted = collate_selfplay_samples(expected.samples)
+            np.testing.assert_array_equal(batch.decisions.candidate_features, wanted.decisions.candidate_features)
+            np.testing.assert_array_equal(batch.policy_targets, wanted.policy_targets)
+            np.testing.assert_array_equal(batch.value_targets, wanted.value_targets)
+            wanted_value = collate_value_samples(expected.value_samples)
+            for name in value_batch.decisions.__dataclass_fields__:
+                if name != "feature_schema_version":
+                    np.testing.assert_array_equal(getattr(value_batch.decisions, name), getattr(wanted_value.decisions, name))
+            np.testing.assert_array_equal(value_batch.value_targets, wanted_value.value_targets)
+            np.testing.assert_array_equal(value_batch.value_weights, wanted_value.value_weights)
             assert seconds > 0 and labels
+    finally:
+        prefetch.close()
+    assert not ({p.pid for p in mp.active_children()} - before_children)
+
+
+def test_prefetch_sends_each_game_spec_once_per_worker(continuation_pool, tmp_path):
+    cfg = replace(continuation_pool, training_workers=1)
+    index, value, *_ = prepare_inputs(cfg, tmp_path / "spec-cache")
+    drawer = make_batch_drawer(index, value, cfg.learner.batch_size)
+    reference_rng = DeterministicRng(cfg.sampling_seed)
+    prefetch_rng = DeterministicRng(cfg.sampling_seed)
+    before_children = {p.pid for p in mp.active_children()}
+    prefetch = SharedReadonlyPrefetch(index, drawer, 1)
+    try:
+        prefetch.start(prefetch_rng, 8)
+        serialized_bytes = 0
+        sample_count = 0
+        for _ in range(8):
+            expected = drawer(reference_rng)
+            drawn, state, batch, value_batch, labels, seconds, _ = prefetch.next()
+            assert state == reference_rng.snapshot() and seconds > 0 and labels
+            assert drawn.references == expected.references
+            for sample in (*drawn.samples, *drawn.value_samples):
+                key = (int(sample.metadata["round_index"]), int(sample.metadata["game_id"]))
+                serialized_bytes += len(prefetch.specifications[key])
+                sample_count += 1
+            wanted = collate_selfplay_samples(expected.samples)
+            np.testing.assert_array_equal(batch.decisions.candidate_features, wanted.decisions.candidate_features)
+            np.testing.assert_array_equal(batch.policy_targets, wanted.policy_targets)
+            wanted_value = collate_value_samples(expected.value_samples)
+            np.testing.assert_array_equal(value_batch.decisions.global_features,
+                                          wanted_value.decisions.global_features)
+            np.testing.assert_array_equal(value_batch.value_targets, wanted_value.value_targets)
+        assert prefetch.specs_sent == len(prefetch.sent_specifications[0]) > 0
+        assert prefetch.spec_cache_hits == sample_count - prefetch.specs_sent > 0
+        assert 0 < prefetch.spec_bytes_sent < serialized_bytes
+        assert prefetch.spec_bytes_sent == sum(
+            len(specification) for specification in prefetch.sent_specifications[0].values())
     finally:
         prefetch.close()
     assert not ({p.pid for p in mp.active_children()} - before_children)
@@ -259,11 +302,16 @@ def test_shared_prefetch_reuse_cached_and_retained_arena_full_and_compact(contin
         expected = drawer(reference_rng)
         drawn, state, batch, value_batch, labels, seconds, _ = second.next()
         assert state == reference_rng.snapshot() and drawn.references == expected.references
-        for actual, samples in [(batch, expected.samples), (value_batch, expected.value_samples)]:
-            wanted = collate_selfplay_samples(samples)
-            np.testing.assert_array_equal(actual.decisions.candidate_features, wanted.decisions.candidate_features)
-            np.testing.assert_array_equal(actual.policy_targets, wanted.policy_targets)
-            np.testing.assert_array_equal(actual.value_targets, wanted.value_targets)
+        wanted = collate_selfplay_samples(expected.samples)
+        np.testing.assert_array_equal(batch.decisions.candidate_features, wanted.decisions.candidate_features)
+        np.testing.assert_array_equal(batch.policy_targets, wanted.policy_targets)
+        np.testing.assert_array_equal(batch.value_targets, wanted.value_targets)
+        wanted_value = collate_value_samples(expected.value_samples)
+        for name in value_batch.decisions.__dataclass_fields__:
+            if name != "feature_schema_version":
+                np.testing.assert_array_equal(getattr(value_batch.decisions, name), getattr(wanted_value.decisions, name))
+        np.testing.assert_array_equal(value_batch.value_targets, wanted_value.value_targets)
+        np.testing.assert_array_equal(value_batch.value_weights, wanted_value.value_weights)
         assert seconds > 0 and labels
 
     # Partial retain compacts surviving entries into a smaller memfd.
@@ -293,11 +341,16 @@ def test_shared_prefetch_reuse_cached_and_retained_arena_full_and_compact(contin
         expected = drawer(reference_rng)
         drawn, state, batch, value_batch, labels, seconds, _ = third.next()
         assert state == reference_rng.snapshot() and drawn.references == expected.references
-        for actual, samples in [(batch, expected.samples), (value_batch, expected.value_samples)]:
-            wanted = collate_selfplay_samples(samples)
-            np.testing.assert_array_equal(actual.decisions.candidate_features, wanted.decisions.candidate_features)
-            np.testing.assert_array_equal(actual.policy_targets, wanted.policy_targets)
-            np.testing.assert_array_equal(actual.value_targets, wanted.value_targets)
+        wanted = collate_selfplay_samples(expected.samples)
+        np.testing.assert_array_equal(batch.decisions.candidate_features, wanted.decisions.candidate_features)
+        np.testing.assert_array_equal(batch.policy_targets, wanted.policy_targets)
+        np.testing.assert_array_equal(batch.value_targets, wanted.value_targets)
+        wanted_value = collate_value_samples(expected.value_samples)
+        for name in value_batch.decisions.__dataclass_fields__:
+            if name != "feature_schema_version":
+                np.testing.assert_array_equal(getattr(value_batch.decisions, name), getattr(wanted_value.decisions, name))
+        np.testing.assert_array_equal(value_batch.value_targets, wanted_value.value_targets)
+        np.testing.assert_array_equal(value_batch.value_weights, wanted_value.value_weights)
         assert seconds > 0 and labels
 
     # Capacity failure while transferring a retained arena must fail cleanly with ValueError (no BufferError / fd leak).
@@ -308,4 +361,18 @@ def test_shared_prefetch_reuse_cached_and_retained_arena_full_and_compact(contin
         SharedReadonlyPrefetch(index, drawer, 4, reuse_cached=True, retained_arena=retained_again)
     assert retained_again.closed
     assert index.cache.entries == 0 and index.cache.bytes == 0
+    assert not mp.active_children()
+
+
+def test_shared_prefetch_supports_independent_loader_workers(continuation_pool, tmp_path):
+    cfg = replace(continuation_pool, training_workers=2)
+    index, value, *_ = prepare_inputs(cfg, tmp_path / "split_loaders")
+    drawer = make_batch_drawer(index, value, cfg.learner.batch_size)
+    prefetch = SharedReadonlyPrefetch(index, drawer, 2, loader_workers=4)
+    try:
+        assert len(prefetch.loader_worker_pids) == 4
+        assert len(prefetch.train_worker_pids) == 2
+        assert prefetch.decoded_games == len(index.split_games("train"))
+    finally:
+        prefetch.close()
     assert not mp.active_children()

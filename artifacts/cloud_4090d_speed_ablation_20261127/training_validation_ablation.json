@@ -1,0 +1,136 @@
+{
+  "experiment": "training_validation_prefetch_lambda_ablation",
+  "measured_at": "2026-11-27",
+  "environment": "cloud n1 (RTX 4090 D, 16 vCPU cgroup, 60 GiB RAM, Ubuntu 20.04 GCC 9, PyTorch 2.14.0+cu132)",
+  "reference_round": "round-010 (round_index=103; all_train=53917, old_train=44956, new_r10_train=8961)",
+  "part_3a_single_step_kernel_and_online_val": {
+    "protocol": "400 pre-collated real policy(256)+value(256) batches in RAM (draw_load=0, collate=0); 30 warmup steps + 370 timed steps; OutcomeLearner with archive_search lambda targets; online validation on 2,048 fixed positions (mean of 3 repeats after 1 warmup).",
+    "runs": [
+      {
+        "mode": "OLD",
+        "code": "OLD",
+        "description": "torch.as_tensor + multi-sync",
+        "warmup30_s": 2.063,
+        "steady370_s": 19.848,
+        "steady_ms_per_step": 53.643,
+        "est_compile_overhead_s": 0.45,
+        "est_4000_steps_update_s": 214.57,
+        "first10_step0": [1.886888, 1.349071, 0.537817, 4.972098],
+        "first10_step9": [1.864049, 1.368961, 0.495088, 4.603886],
+        "val_2048pos": {
+          "256": {"sec_per_call": 0.119, "policy_loss": 1.402898, "value_loss": 0.971328},
+          "2048": {"sec_per_call": 0.0651, "policy_loss": 1.402898, "value_loss": 0.971328}
+        }
+      },
+      {
+        "mode": "NEW_nopin",
+        "code": "NEW (copy_to_device patched to plain torch.as_tensor)",
+        "description": "Isolates single-sync readback + GPU-side validation sum without per-tensor pin_memory",
+        "warmup30_s": 2.231,
+        "steady370_s": 19.949,
+        "steady_ms_per_step": 53.917,
+        "est_compile_overhead_s": 0.61,
+        "est_4000_steps_update_s": 215.67,
+        "first10_step0": [1.886888, 1.349071, 0.537817, 4.972098],
+        "first10_step9": [1.864049, 1.368961, 0.495088, 4.603886],
+        "val_2048pos": {
+          "256": {"sec_per_call": 0.1179, "policy_loss": 1.402898, "value_loss": 0.971328},
+          "2048": {"sec_per_call": 0.0644, "policy_loss": 1.402898, "value_loss": 0.971328}
+        }
+      },
+      {
+        "mode": "NEW_pin",
+        "code": "NEW (as-is with per-tensor pin_memory + non_blocking=True)",
+        "description": "Isolates per-tensor copy_to_device pin_memory overhead (+3.5% slower than OLD)",
+        "warmup30_s": 2.248,
+        "steady370_s": 20.545,
+        "steady_ms_per_step": 55.528,
+        "est_compile_overhead_s": 0.58,
+        "est_4000_steps_update_s": 222.11,
+        "first10_step0": [1.886888, 1.349071, 0.537817, 4.972098],
+        "first10_step9": [1.864049, 1.368961, 0.495088, 4.603886],
+        "val_2048pos": {
+          "256": {"sec_per_call": 0.1184, "policy_loss": 1.402898, "value_loss": 0.971328},
+          "2048": {"sec_per_call": 0.064, "policy_loss": 1.402898, "value_loss": 0.971328}
+        }
+      }
+    ],
+    "compile_training_result": {
+      "mode": "NEW_compiled_nopin / NEW_compiled_pin",
+      "status": "failed_environment_incompatible",
+      "error": "torch._inductor.exc.InductorError: CppCompileError: g++: error: unrecognized command line option '-std=c++20'; did you mean '-std=c++2a'?",
+      "cause": "Cloud Ubuntu 20.04 system g++ is GCC 9; PyTorch 2.14 Inductor dynamic-shape C++ wrapper requires GCC >= 10."
+    },
+    "numerical_parity": "All 3 runnable modes (OLD, NEW_nopin, NEW_pin) matched to 6 decimal places on step0, step9, and 2,048-position validation loss."
+  },
+  "part_3b_offline_full_validation_3000_games": {
+    "protocol": "3,000 real validation games (240,521 positions, ~5% split of 60k pool) via offline_outcome.evaluate; 2 consecutive full passes (pass1 cold decode, pass2 repeat validation).",
+    "actual_compact_cache_footprint_MiB": 2175.1,
+    "runs": [
+      {"mode": "OLD", "cache_mib": 256, "val_bs": 256, "games": 3000, "positions": 240521, "pass1_cold_s": 52.37, "pass2_repeat_s": 25.04, "pass2_misses": 3000, "cache_bytes_MiB": 255.6, "policy_loss": 1.357033, "value_loss": 0.752531},
+      {"mode": "OLD", "cache_mib": 2048, "val_bs": 256, "games": 3000, "positions": 240521, "pass1_cold_s": 27.36, "pass2_repeat_s": 24.32, "pass2_misses": 3000, "cache_bytes_MiB": 2047.7, "policy_loss": 1.357033, "value_loss": 0.752531},
+      {"mode": "OLD", "cache_mib": 2048, "val_bs": 2048, "games": 3000, "positions": 240521, "pass1_cold_s": 22.01, "pass2_repeat_s": 20.52, "pass2_misses": 3000, "cache_bytes_MiB": 2047.7, "policy_loss": 1.357033, "value_loss": 0.752531},
+      {"mode": "NEW", "cache_mib": 2048, "val_bs": 2048, "games": 3000, "positions": 240521, "pass1_cold_s": 22.06, "pass2_repeat_s": 20.34, "pass2_misses": 3000, "cache_bytes_MiB": 2047.7, "policy_loss": 1.357033, "value_loss": 0.752531},
+      {"mode": "OLD", "cache_mib": 4096, "val_bs": 256, "games": 3000, "positions": 240521, "pass1_cold_s": 28.75, "pass2_repeat_s": 9.07, "pass2_misses": 0, "cache_bytes_MiB": 2175.1, "policy_loss": 1.357033, "value_loss": 0.752531},
+      {"mode": "OLD", "cache_mib": 4096, "val_bs": 2048, "games": 3000, "positions": 240521, "pass1_cold_s": 20.82, "pass2_repeat_s": 5.48, "pass2_misses": 0, "cache_bytes_MiB": 2175.1, "policy_loss": 1.357033, "value_loss": 0.752531},
+      {"mode": "NEW", "cache_mib": 4096, "val_bs": 2048, "games": 3000, "positions": 240521, "pass1_cold_s": 23.94, "pass2_repeat_s": 5.12, "pass2_misses": 0, "cache_bytes_MiB": 2175.1, "policy_loss": 1.357033, "value_loss": 0.752531}
+    ]
+  },
+  "part_3c_online_lambda_parallel": {
+    "protocol": "prepare_round_targets on 8,961 real round-010 train games (lam=0.8), verified bit-exact via np.array_equal against workers=1.",
+    "runs": [
+      {"workers": 1, "games": 8961, "wall_s": 23.38, "bit_exact": true},
+      {"workers": 4, "games": 8961, "wall_s": 11.1, "bit_exact": true},
+      {"workers": 8, "games": 8961, "wall_s": 10.16, "bit_exact": true},
+      {"workers": 12, "games": 8961, "wall_s": 9.51, "bit_exact": true}
+    ]
+  },
+  "part_3d_loader_workers_and_retained_arena": {
+    "new_r10_train_8961_games_scaling": [
+      {"loader_workers": 4, "games": 8961, "warmup_s": 36.01, "total_init_s": 36.01, "arena_GiB": 1.48},
+      {"loader_workers": 8, "games": 8961, "warmup_s": 21.43, "total_init_s": 21.43, "arena_GiB": 1.48},
+      {"loader_workers": 12, "games": 8961, "warmup_s": 17.78, "total_init_s": 17.78, "arena_GiB": 1.48},
+      {"loader_workers": 14, "games": 8961, "warmup_s": 16.61, "total_init_s": 16.61, "arena_GiB": 1.48}
+    ],
+    "full_pool_and_cross_round_retained_arena": {
+      "prev_44956_games_cold_os_cache_lw12": {"games": 44956, "loader_workers": 12, "warmup_s": 106.81, "arena_GiB": 7.39},
+      "prev_44956_games_warm_os_cache_lw12": {"games": 44956, "loader_workers": 12, "warmup_s": 64.35, "arena_GiB": 7.39},
+      "retain_close_16GiB": {"retain_close_s": 4.0269, "cache_entries": 44956, "retained_GiB": 7.39},
+      "next_round_53917_games_incremental_lw12": {"total_games": 53917, "reused_games": 44956, "decoded_games": 8961, "warmup_s": 31.09, "total_init_s": 31.1, "arena_GiB": 8.87},
+      "full_53917_games_warm_os_cache_lw12": {"total_games": 53917, "reused_games": 0, "decoded_games": 53917, "warmup_s": 74.57, "arena_GiB": 8.87},
+      "full_53917_games_100pct_reused_arena": {"reused_games": 53917, "decoded_games": 0, "warmup_s_runs": [17.61, 16.47], "arena_GiB": 8.87}
+    }
+  },
+  "part_3e_prefetch_training_500_steps_full_53917_pool": {
+    "protocol": "500 real OutcomeLearner steps over full 53,917-game (8.87 GiB) SharedReadonlyPrefetch memfd arena (policy=256 + value=256 separate batches), comparing training_workers=2, 4, 6 against cloud r10 serial baseline (tw=0: draw_load=127.6s, collate=111.8s, update_host=175.3s, val=41.9s, total=458.8s).",
+    "runs": [
+      {
+        "tw": 4,
+        "steps": 500,
+        "train_500_s": 37.12,
+        "steps_per_s": 13.47,
+        "phases_s": {"draw_load": 4.46, "collate": 0.0, "update_host": 32.16, "checkpoint": 0.23, "validation": 0.0, "remainder": 0.27},
+        "est_4000_train_only_s": 296.9,
+        "est_4000_plus_31s_inc_warmup_s": 328.0
+      },
+      {
+        "tw": 2,
+        "steps": 500,
+        "train_500_s": 39.53,
+        "steps_per_s": 12.65,
+        "phases_s": {"draw_load": 6.92, "collate": 0.0, "update_host": 32.11, "checkpoint": 0.26, "validation": 0.0, "remainder": 0.24},
+        "est_4000_train_only_s": 316.3,
+        "est_4000_plus_31s_inc_warmup_s": 347.3
+      },
+      {
+        "tw": 6,
+        "steps": 500,
+        "train_500_s": 40.94,
+        "steps_per_s": 12.21,
+        "phases_s": {"draw_load": 5.81, "collate": 0.0, "update_host": 33.68, "checkpoint": 0.22, "validation": 0.0, "remainder": 1.23},
+        "est_4000_train_only_s": 327.5,
+        "est_4000_plus_31s_inc_warmup_s": 358.6
+      }
+    ]
+  }
+}

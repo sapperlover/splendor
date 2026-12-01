@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from os import PathLike
 from typing import Any
 
+import numpy as np
 import torch
 from torch import Tensor, nn
 from torch.distributions import Categorical
@@ -131,6 +132,68 @@ class TorchStateBatch:
         )
 
 
+def copy_to_device(array: Any, device: torch.device | str | None) -> Tensor:
+    """Move a NumPy array or tensor directly to ``device``."""
+
+    tensor_device = torch.device("cpu") if device is None else torch.device(device)
+    return torch.as_tensor(array, device=tensor_device)
+
+
+def _packed_to_device(arrays: dict[str, Any], device: torch.device) -> dict[str, Tensor]:
+    """Upload several CPU arrays through one pinned buffer and return views."""
+
+    if device.type == "cpu":
+        return {name: torch.as_tensor(value, device=device) for name, value in arrays.items()}
+    specs = []
+    packed_bytes = 0
+    for name, value in arrays.items():
+        array = np.asarray(value)
+        packed_bytes = (packed_bytes + 7) // 8 * 8
+        specs.append((name, array, packed_bytes, array.nbytes))
+        packed_bytes += array.nbytes
+    host = torch.empty(packed_bytes, dtype=torch.uint8, pin_memory=True)
+    host_bytes = host.numpy()
+    for _name, array, offset, nbytes in specs:
+        np.copyto(host_bytes[offset:offset + nbytes].view(array.dtype).reshape(array.shape), array)
+    packed = host.to(device, non_blocking=True)
+    result = {}
+    for name, array, offset, nbytes in specs:
+        dtype = torch.as_tensor(np.empty((0,), dtype=array.dtype)).dtype
+        result[name] = packed[offset:offset + nbytes].view(dtype).view(array.shape)
+    return result
+
+
+STATE_BATCH_FIELDS = tuple(
+    name for name in TorchStateBatch.__dataclass_fields__ if name != "feature_schema_version"
+)
+
+
+def decision_state_batch(
+    batch: EncodedDecisionBatch | TorchDecisionBatch | EncodedStateBatch | TorchStateBatch,
+) -> EncodedStateBatch | TorchStateBatch:
+    """Discard candidate tensors without copying a decision batch."""
+
+    if isinstance(batch, (EncodedStateBatch, TorchStateBatch)):
+        return batch
+    state_type = EncodedStateBatch if isinstance(batch, EncodedDecisionBatch) else TorchStateBatch
+    return state_type(
+        feature_schema_version=batch.feature_schema_version,
+        **{name: getattr(batch, name) for name in STATE_BATCH_FIELDS},
+    )
+
+
+def concatenate_state_batches(first: TorchStateBatch, second: TorchStateBatch) -> TorchStateBatch:
+    """Concatenate two prepared tensor state batches along the sample axis."""
+
+    if first.feature_schema_version != second.feature_schema_version:
+        raise ValueError("state batch feature schema versions must match")
+    return TorchStateBatch(
+        feature_schema_version=first.feature_schema_version,
+        **{name: torch.cat((getattr(first, name), getattr(second, name)), dim=0)
+           for name in STATE_BATCH_FIELDS},
+    )
+
+
 def tensorize_state(
     batch: EncodedStateBatch,
     *,
@@ -139,27 +202,12 @@ def tensorize_state(
     """Convert the frozen NumPy state contract to FP32/bool tensors."""
 
     tensor_device = torch.device("cpu") if device is None else torch.device(device)
-
-    def tensor(name: str) -> Tensor:
-        return torch.as_tensor(getattr(batch, name), device=tensor_device)
-
+    values = _packed_to_device(
+        {name: getattr(batch, name) for name in STATE_BATCH_FIELDS}, tensor_device
+    )
     return TorchStateBatch(
         feature_schema_version=batch.feature_schema_version,
-        global_features=tensor("global_features"),
-        market_t1=tensor("market_t1"),
-        market_t1_mask=tensor("market_t1_mask"),
-        market_t2=tensor("market_t2"),
-        market_t2_mask=tensor("market_t2_mask"),
-        market_t3=tensor("market_t3"),
-        market_t3_mask=tensor("market_t3_mask"),
-        self_reserved=tensor("self_reserved"),
-        self_reserved_mask=tensor("self_reserved_mask"),
-        opponent_reserved=tensor("opponent_reserved"),
-        opponent_reserved_mask=tensor("opponent_reserved_mask"),
-        nobles=tensor("nobles"),
-        nobles_mask=tensor("nobles_mask"),
-        pending_card=tensor("pending_card"),
-        pending_card_mask=tensor("pending_card_mask"),
+        **values,
     )
 
 
@@ -171,29 +219,14 @@ def tensorize_batch(
     """Convert the frozen NumPy contract to FP32/bool tensors."""
 
     tensor_device = torch.device("cpu") if device is None else torch.device(device)
-
-    def tensor(name: str) -> Tensor:
-        return torch.as_tensor(getattr(batch, name), device=tensor_device)
-
+    values = _packed_to_device(
+        {name: getattr(batch, name) for name in TorchDecisionBatch.__dataclass_fields__
+         if name != "feature_schema_version"},
+        tensor_device,
+    )
     return TorchDecisionBatch(
         feature_schema_version=batch.feature_schema_version,
-        global_features=tensor("global_features"),
-        market_t1=tensor("market_t1"),
-        market_t1_mask=tensor("market_t1_mask"),
-        market_t2=tensor("market_t2"),
-        market_t2_mask=tensor("market_t2_mask"),
-        market_t3=tensor("market_t3"),
-        market_t3_mask=tensor("market_t3_mask"),
-        self_reserved=tensor("self_reserved"),
-        self_reserved_mask=tensor("self_reserved_mask"),
-        opponent_reserved=tensor("opponent_reserved"),
-        opponent_reserved_mask=tensor("opponent_reserved_mask"),
-        nobles=tensor("nobles"),
-        nobles_mask=tensor("nobles_mask"),
-        pending_card=tensor("pending_card"),
-        pending_card_mask=tensor("pending_card_mask"),
-        candidate_features=tensor("candidate_features"),
-        candidate_mask=tensor("candidate_mask"),
+        **values,
     )
 
 
@@ -289,19 +322,21 @@ class ActorCritic(nn.Module):
     def _prepare(
         self, batch: EncodedDecisionBatch | TorchDecisionBatch
     ) -> TorchDecisionBatch:
-        prepared = (
-            tensorize_batch(batch, device=self.device)
-            if isinstance(batch, EncodedDecisionBatch)
-            else batch.to(self.device)
-        )
+        if isinstance(batch, EncodedDecisionBatch):
+            candidate_mask = np.asarray(batch.candidate_mask)
+            if candidate_mask.ndim != 2 or not candidate_mask.any(axis=1).all():
+                raise ValueError("every sample must contain at least one legal candidate")
+            prepared = tensorize_batch(batch, device=self.device)
+        else:
+            prepared = batch.to(self.device)
+            if prepared.candidate_mask.ndim != 2 or not torch.all(
+                prepared.candidate_mask.any(dim=1)
+            ):
+                raise ValueError("every sample must contain at least one legal candidate")
         if prepared.feature_schema_version != self.config.feature_schema_version:
             raise ValueError(
                 "batch feature schema version does not match model configuration"
             )
-        if prepared.candidate_mask.ndim != 2 or not torch.all(
-            prepared.candidate_mask.any(dim=1)
-        ):
-            raise ValueError("every sample must contain at least one legal candidate")
         return prepared
 
     def _pool_cards(self, features: Tensor, mask: Tensor, capacity: int) -> Tensor:

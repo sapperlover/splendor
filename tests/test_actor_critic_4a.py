@@ -186,6 +186,14 @@ def test_candidate_padding_mask_rejects_values_and_zero_candidate_rows(
     )
     with pytest.raises(ValueError, match="at least one legal candidate"):
         model(empty)
+    numpy_batch = collate_encoded_decisions((one, many))
+    numpy_empty = replace(
+        numpy_batch,
+        candidate_features=numpy_batch.candidate_features[:, :0],
+        candidate_mask=np.zeros((2, 0), dtype=bool),
+    )
+    with pytest.raises(ValueError, match="at least one legal candidate"):
+        model(numpy_empty)
 
 
 def test_all_set_and_pending_padding_is_output_invariant(initial_state, catalog) -> None:

@@ -64,7 +64,10 @@ def initialize_learner(config, identity, steps):
     model = add_continuation_heads(base, predict_opponent_policy=auxiliary.opponent_policy_weight > 0,
                                   predict_shortterm_value=auxiliary.shortterm_value_weight > 0,
                                   predict_score_ownership=auxiliary.score_ownership_weight > 0)
-    learner = AlphazeroLearner(model, config.learner, sampling_rng=DeterministicRng(config.sampling_seed))
+    learner = AlphazeroLearner(
+        model, config.learner, sampling_rng=DeterministicRng(config.sampling_seed),
+        compile_training=config.compile_training,
+    )
     learner.replay_identity = identity
     learner.round_steps_target = steps
     learner.parent_checkpoint = initialization(config)

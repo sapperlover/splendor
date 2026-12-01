@@ -14,7 +14,8 @@ from typing import Any, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 import numpy as np
 
-from .features import EncodedDecisionBatch, FEATURE_SCHEMA, FEATURE_SCHEMA_VERSION, PHASE_ORDER
+from .features import (EncodedDecisionBatch, EncodedStateBatch, FEATURE_SCHEMA,
+                       FEATURE_SCHEMA_VERSION, PHASE_ORDER)
 from .search_training import SearchBudgetRandomization, prune_policy_counts
 
 DATA_SCHEMA = "splendor-mcts-selfplay-v1"
@@ -452,6 +453,13 @@ class SelfPlayBatch:
     references: tuple[dict[str, int | str], ...]
 
 
+@dataclass(frozen=True, slots=True)
+class ValueBatch:
+    decisions: EncodedStateBatch
+    value_targets: np.ndarray
+    value_weights: np.ndarray
+
+
 def collate_selfplay_samples(samples: Sequence[SelfPlaySample]) -> SelfPlayBatch:
     if not samples:
         raise ValueError("cannot collate an empty self-play batch")
@@ -481,6 +489,22 @@ def collate_selfplay_samples(samples: Sequence[SelfPlaySample]) -> SelfPlayBatch
         np.asarray([s.arrays["policy_weight"][s.index] for s in samples], dtype=np.float32),
         np.asarray([s.arrays["value_weight"][s.index] for s in samples], dtype=np.float32),
         references,
+    )
+
+
+def collate_value_samples(samples: Sequence[SelfPlaySample]) -> ValueBatch:
+    """Collate only the state and value labels consumed by a detached value batch."""
+
+    if not samples:
+        raise ValueError("cannot collate an empty value batch")
+    decisions = EncodedStateBatch(
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        **{name: np.stack([s.arrays[name][s.index] for s in samples]) for name in STATE_FIELDS},
+    )
+    return ValueBatch(
+        decisions,
+        np.asarray([s.arrays["value_target"][s.index] for s in samples], dtype=np.float32),
+        np.asarray([s.arrays["value_weight"][s.index] for s in samples], dtype=np.float32),
     )
 
 

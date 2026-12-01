@@ -1,6 +1,6 @@
 # Entity attention v1 配置
 
-[`lambda161924_fpu_p60k_iteration_20261124.json`](lambda161924_fpu_p60k_iteration_20261124.json) 每轮 10k 新局，第四轮起训练 4,000 步，学习率 `2e-5`，主 value 用归档搜索 λ=0.8。云端采集使用 W14、2000 活跃局和 B 桶 `[64,128,256,500]`，训练用 4 worker 并发解码和异步预取。每轮对原 R37 跑 1,000 pair greedy 和 1,000 pair 双方 FPU S128N1（各总 128）。轮末搜索与[在线搜索预设](evaluation_online_search_a_fpu_r37.json)、[日常搜索预设](evaluation_search_a_r43.json)使用相同的云端配置 A。[在线配方与命令](../../docs/guides/value_outcome_zh-CN.md#在线混合预算自迭代)
+[`lambda161924_fpu_p60k_iteration_20261124.json`](lambda161924_fpu_p60k_iteration_20261124.json) 每轮 10k 新局，第四轮起 4,000 步、学习率 `2e-5`、归档搜索 λ=0.8。采集 W12／2,000 活跃局／5 ms，训练 W4、解码 W12、校验与 λ 标签 W8，训练与跨轮保留上限各 16 GiB。每轮对原 R37 跑 CPU12 greedy 和配置 A 的双方 FPU S128N1（各总 128），各 1,000 pair。独立评测另有 [GPU eager greedy](evaluation_greedy_cloud_eager_r43.json)，离线重训可使用 [60k λ](offline_cloud_4090d_60k_scalar_lambda.json) 与 [104k R37 权重起点](offline_cloud_4090d_104k_r37_lr2e5.json) 预设。[完整配置与入口](../../docs/guides/cloud_4090d_zh-CN.md)
 
 2026-10-27新增[`offline_r37_104k_lr1e4_20261027.json`](offline_r37_104k_lr1e4_20261027.json)与[`offline_r37_104k_lr2e5_20261027.json`](offline_r37_104k_lr2e5_20261027.json)：相同104k无辅助离线预设，仅增加原R37权重身份并设对应lr；新AdamW／原离线种子，18GiB／4 worker、350552步上限、5%主KL＋MSE早停选点保持。[命令与验证](../../artifacts/entity_attention_r37_104k_offline_lr_20261027/README.md)，未启动正式训练。
 
@@ -62,12 +62,15 @@
 
 2026-10-19新增[128×2](model_relations_128x2.json)和[256×4](model_relations_256x4.json)购买关系预设：`market_relations=true`、`value_readout="global_players_market"`，市场与双方明保留牌共用8维公开购买关系＋全局/双方玩家/市场均值的value读取；无辅助参数分别583,682／3,828,226。它们是`model_config`片段，旧配置不自动切换；辅助升级会保留两项开关。明保留扩展复用原开关和参数，盲保留不追加关系。[结构、兼容性和有限验证](../../artifacts/entity_attention_relations_20261019/README.md)。
 
+2026-11-30新增[`evaluation_256x4_cloud_latest100k_fpu.json`](evaluation_256x4_cloud_latest100k_fpu.json)：目标使用既有[`model_relations_256x4.json`](model_relations_256x4.json)（hidden256／8头／4层／FFN1024／dropout0，`market_relations=true`、`value_readout="global_players_market"`），对原R37跑配置A、1,000 pair、双方FPU0.3／`c_puct=1.0`／S128N1，独立种子。目标checkpoint默认`runs/entity_attention_256x4_cloud_latest100k_20261130/checkpoints/final.pt`；当前`OutcomeOffline`训练结束只直接发布`final.pt`。
+
 操作和结果说明见 [专题指南](../../docs/guides/entity_attention_offline_zh-CN.md)。所有命令从仓库根目录执行。
 
 | 配置 | 用途与前置条件 |
 | --- | --- |
 | `offline_256x4_aux_r24_r43_20261014.json` | 256×4随机初始化、双辅助各0.25、PSW关闭，原R24–43的20000局，曝光12次／68041步，每5%完整留出评估并按KL＋胜负MSE选完整checkpoint，随后对R43测1000pair greedy／200pair S1024；[运行与续跑](../../artifacts/entity_attention_256x4_aux_r24_r43_20261014/README.md)。本配置使用 `splendor.offline_scratch`，不能交给旧 `offline_objectives` CLI。 |
 | `model_256x4.json` | 新模型的 `model_config` 片段：hidden256、heads8、layers4、FFN1024、dropout0，3,628,034参数；嵌入新训练配置或交给`build_actor_critic`，不是完整训练CLI配置。历史默认仍128×2，旧R43不能直接按大模型续训。[结构与有限验证](../../artifacts/entity_attention_256x4_20261014/README.md) |
+| `evaluation_256x4_cloud_latest100k_fpu.json` | 大号离线目标对原R37的独立搜索评测：配置A（W12、2,000活跃局、B500、FP32/native-cudagraph），1,000 pair，双方`fpu_reduction=0.3`、`c_puct=1.0`、S128N1（每方总128）；目标checkpoint默认`runs/entity_attention_256x4_cloud_latest100k_20261130/checkpoints/final.pt`。 |
 | `offline_r24_r43_policy_surprise_20261013.json`、`offline_r24_r43_value_auxiliary_20261013.json` | 原R43起点，绝对R24–43的20000局固定池，各22681步；50% PSW与双辅助头（各权重0.25）分别训练。训练完成，随后独立执行final对原R43各1000pair greedy：51.350%／53.900%，辅助组区间高于50%。[命令](../../artifacts/entity_attention_r24_r43_offline_objectives_20261013/README.md)、[结果](../../artifacts/entity_attention_r24_r43_offline_objectives_20261013/results.md) |
 | `r9_online_lr2e5_1000_forever_20261011.json`、`hybrid_r9_online_lr2e5_1000_forever_20261011.json` | 原第9轮／38898步续训，继承第4–9轮6000局及原split；纯在线、1000局／1000步／lr2e-5／batch256、B500采集。1000步完整模型无条件升级；每轮greedy、绝对第12／15……轮搜索各200pair；无限循环，同一命令启动／恢复。已完成截至绝对第43轮的34轮续训；历史命令保留，重新执行将恢复／继续运行。[流程与命令](../../docs/guides/entity_attention_p4_pool_forever_plan_20261011_zh-CN.md) |
 | `p4_pool_iteration_20261010.json`、`hybrid_p4_pool_20261010.json` | P4/34398步及连续AdamW，9轮1000局/500步，旧池／在线224／32渐变至第6轮32／224，第7轮起仅在线近6000局；采集B500、Graph档16/32/64/128/192/256/384/500。教师无条件升级；主线、同预算对照、全量留出及14面板已全部完成，终点搜索胜过三个已测对手，限定单seed/DEV，未确定最优参数。[完整报告](../../docs/reports/entity_attention_p4_pool_iteration_20261010_zh-CN.md)、[数据与命令](../../docs/guides/entity_attention_p4_pool_iteration_zh-CN.md) |

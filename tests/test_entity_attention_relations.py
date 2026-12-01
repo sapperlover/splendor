@@ -6,7 +6,12 @@ import torch
 
 from splendor.actor_critic import build_actor_critic
 from splendor.entity_attention import PlayersMarketValueHead, market_purchase_relations
+from splendor.features import FEATURE_SCHEMA, SCALES
 from splendor.value_auxiliary import add_auxiliary_heads
+
+
+TOKEN_SCALES = torch.tensor(SCALES.token_by_color[:5])
+GOLD_SCALE = torch.tensor(SCALES.token_by_color[5])
 
 
 @pytest.fixture(autouse=True, scope='module')
@@ -29,7 +34,8 @@ def test_purchase_relations_gold_discounts_unknown_and_padding():
     opponent = torch.zeros(1, 14)
     opponent[0, :6] = torch.tensor([1/4, 0, 0, 0, 0, 2/5])
     opponent[0, 6:11] = torch.tensor([1, 1, 2, 0, 0]) / 18
-    actual = market_purchase_relations(cards, torch.tensor([[True, True, True, False]]), opponent)
+    actual = market_purchase_relations(
+        cards, torch.tensor([[True, True, True, False]]), opponent, TOKEN_SCALES, GOLD_SCALE)
     expected = torch.tensor([[[2/7, 2/7, 0, 0, 1/7, 3/14, 1, 0],
                               [0, 1/7, 0, 0, 0, 0, 0, 1], [0]*8, [0]*8]])
     torch.testing.assert_close(actual, expected)
@@ -42,7 +48,8 @@ def test_exact_affordability_survives_normalization(bonus):
     cards[..., 13:18] = bonus / 7
     opponent = torch.zeros(1, 14)
     opponent[:, 6:11] = bonus / 18
-    actual = market_purchase_relations(cards, torch.ones(1, 1, dtype=torch.bool), opponent)
+    actual = market_purchase_relations(
+        cards, torch.ones(1, 1, dtype=torch.bool), opponent, TOKEN_SCALES, GOLD_SCALE)
     torch.testing.assert_close(actual[..., :6], torch.zeros(1, 1, 6), atol=0, rtol=0)
     assert actual[0, 0, 7] == 1
 
@@ -144,16 +151,22 @@ def test_public_reservations_share_relations_and_exclude_blind_cards(
     hook = model.market_relation_encoder.register_forward_hook(capture)
     logits, value = model(batch)
     hook.remove()
-    assert len(inputs) == 5  # three market tiers, self reserves, opponent reserves
-    for cards, actual in zip((own, opponent), inputs[-2:]):
+    assert len(inputs) == 1  # all market tiers and public reserves share one projection
+    actual_groups = inputs[0].split(
+        (FEATURE_SCHEMA.market_capacity,) * 3 + (FEATURE_SCHEMA.reserved_capacity,) * 2,
+        dim=1,
+    )
+    for cards, actual in zip((own, opponent), actual_groups[-2:]):
         public = torch.tensor([[True, False, False]])
-        expected = market_purchase_relations(cards, public, global_features[:, model.opponent_indices])
+        expected = market_purchase_relations(
+            cards, public, global_features[:, model.opponent_indices], model.market_token_scales,
+            model.market_gold_scale)
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
         assert actual[:, 0, :5].sum() > 0
         assert torch.count_nonzero(actual[:, 1:]) == 0
     assert torch.isfinite(logits).all() and torch.isfinite(value).all()
     (logits[:, 0].square().sum() + (value - 1).square().sum()).backward()
-    assert all(output.grad[:, 0].abs().sum() > 0 for output in outputs[-2:])
+    assert outputs[0].grad[:, 9:15].abs().sum() > 0
 
 
 @pytest.mark.parametrize('changes', [{'market_relations': 1}, {'market_relations': 'true'},

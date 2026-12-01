@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import json
 import math
+import os
 import shutil
 import sys
 import time
@@ -17,9 +18,10 @@ from pathlib import Path
 
 import torch
 
+from .actor_critic import copy_to_device
 from .alphazero_checkpoint import load_alphazero_checkpoint, move_optimizer_state
 from .alphazero_recording import ReferenceWriter, append_json, read_json, sha256, source_identity, write_json
-from .alphazero_train import (AlphazeroLearner, LearnerConfig, _torch_batch, alphazero_loss_sums,
+from .alphazero_train import (AlphazeroLearner, LearnerConfig, _cpu_scalar_sums, _torch_batch, alphazero_loss_sums,
                              draw_training_batch, label_statistics, metric_ratios, run_training_round)
 from .alphazero_replay import PositionPool
 from .compact_game_cache import CompactGameCache
@@ -59,6 +61,9 @@ class OfflineObjectiveConfig:
     draw_exposures: float = 4.0
     cache_mib: int = 8192
     training_workers: int = 4
+    validation_cache_mib: int = 2048
+    loader_workers: int | None = None
+    compile_training: bool = False
     sampling_seed: int = 34410000
     validation_seed: int = 34420000
     auxiliary_initialization_seed: int = 36100000
@@ -76,6 +81,12 @@ class OfflineObjectiveConfig:
             raise ValueError("exposures and cache must be positive")
         if type(self.training_workers) is not int or self.training_workers < 0:
             raise ValueError("training_workers must be a nonnegative integer")
+        if type(self.validation_cache_mib) is not int or self.validation_cache_mib <= 0:
+            raise ValueError("validation_cache_mib must be a positive integer")
+        if self.loader_workers is not None and (type(self.loader_workers) is not int or self.loader_workers <= 0):
+            raise ValueError("loader_workers must be a positive integer")
+        if type(self.compile_training) is not bool:
+            raise ValueError("compile_training must be bool")
         if self.learner.max_steps_per_round is not None:
             raise ValueError("offline budget is determined by draw_exposures")
         if self.policy_surprise_weighting is not None and self.value_auxiliary is not None:
@@ -100,15 +111,32 @@ def freeze_inputs(config, output):
         "initial_checkpoint_sha256": config.initial_checkpoint_sha256})
 
 
+def _comparable_offline_config(raw: dict) -> dict:
+    ignored = ("encoder_grad_norm_every_steps", "training_workers", "validation_cache_mib",
+               "loader_workers", "compile_training")
+    cleaned = {k: v for k, v in raw.items() if k not in ignored}
+    auxiliary_config = cleaned.get("continuation_auxiliary")
+    if auxiliary_config is not None and auxiliary_config.get("score_ownership_weight") == 0:
+        cleaned["continuation_auxiliary"] = {k: v for k, v in auxiliary_config.items() if k != "score_ownership_weight"}
+    return cleaned
+
+
+def _resume_match_config(raw: dict) -> dict:
+    cleaned = {k: v for k, v in raw.items() if k != "cache_mib"}
+    if isinstance(cleaned.get("learner"), dict):
+        cleaned["learner"] = {
+            k: v for k, v in cleaned["learner"].items()
+            if k not in ("checkpoint_every_steps", "validation_batch_size")
+        }
+    return cleaned
+
+
 def freeze_history_inputs(config, output, *, initialization):
     """Filter absolute generation IDs, retaining original whole-game splits."""
     frozen = asdict(config)
-    # Diagnostic cadence does not change targets, sampling or optimizer updates.
-    # Keep it in config/source records, but allow changing it on an existing run.
-    training_config = {k: v for k, v in frozen.items() if k not in ("encoder_grad_norm_every_steps", "training_workers")}
-    auxiliary_config = training_config.get("continuation_auxiliary")
-    if auxiliary_config is not None and auxiliary_config.get("score_ownership_weight") == 0:
-        training_config["continuation_auxiliary"] = {k:v for k,v in auxiliary_config.items() if k != "score_ownership_weight"}
+    # Execution and diagnostic knobs do not change targets, sampling or updates.
+    # Keep them in config/source records, while allowing changes on resume.
+    training_config = _comparable_offline_config(frozen)
     output.mkdir(parents=True, exist_ok=True)
     if sha256(Path(config.manifest)) != config.manifest_sha256:
         raise ValueError("source historical manifest changed")
@@ -117,13 +145,8 @@ def freeze_history_inputs(config, output, *, initialization):
         raise ValueError("initial checkpoint changed")
     if (output / "config.json").exists():
         saved_config = read_json(output / "config.json")
-        saved_training_config = {k: v for k, v in saved_config.items()
-                                 if k not in ("encoder_grad_norm_every_steps", "training_workers")}
-        saved_auxiliary = saved_training_config.get("continuation_auxiliary")
-        if saved_auxiliary is not None and saved_auxiliary.get("score_ownership_weight") == 0:
-            saved_training_config["continuation_auxiliary"] = {k:v for k,v in saved_auxiliary.items() if k != "score_ownership_weight"}
-        if ({k: v for k, v in saved_training_config.items() if k != "cache_mib"}
-                != {k: v for k, v in training_config.items() if k != "cache_mib"}):
+        saved_training_config = _comparable_offline_config(saved_config)
+        if _resume_match_config(saved_training_config) != _resume_match_config(training_config):
             raise ValueError("offline resume requires the identical frozen configuration")
         # Preserve old checkpoint/data digests, including their original cache
         # field. Actual execution settings are recorded in every source session.
@@ -196,7 +219,10 @@ def initialize_learner(config, identity, steps):
         model = add_auxiliary_heads(base, predict_score=auxiliary.score_loss_weight > 0)
     else:
         model = base
-    learner = AlphazeroLearner(model, config.learner, sampling_rng=DeterministicRng(config.sampling_seed))
+    learner = AlphazeroLearner(
+        model, config.learner, sampling_rng=DeterministicRng(config.sampling_seed),
+        compile_training=config.compile_training,
+    )
     if config.value_auxiliary is not None:
         extend_optimizer_state(payload.optimizer_state_dict, base, model, learner.optimizer)
     else:
@@ -222,8 +248,17 @@ def evaluate(learner, index, fixed, auxiliary, progress_auxiliary=None, continua
             ({"round_index": g.round_index, "game_id": g.game_id, "decision_index": i}
              for g in index.split_games("validation") for i in range(g.decision_count)))
     totals = Counter()
+    gpu_sums: dict[str, torch.Tensor] = {}
     was_training = learner.model.training
     learner.model.eval()
+
+    def accumulate_gpu(values):
+        for key, tensor in values.items():
+            detached = tensor.detach().to(dtype=torch.float64)
+            if key in gpu_sums:
+                gpu_sums[key] += detached
+            else:
+                gpu_sums[key] = detached.clone()
 
     def flush(samples):
         batch = collate_selfplay_samples(samples)
@@ -236,45 +271,46 @@ def evaluate(learner, index, fixed, auxiliary, progress_auxiliary=None, continua
                                               tensors["value_weights"], continuation_auxiliary)
                 if continuation_auxiliary.score_ownership_weight > 0:
                     from .score_ownership import score_ownership_diagnostic_sums
-                    from .alphazero_train import _cpu_scalar_sums
                     sums.update(score_ownership_diagnostic_sums(predictions, labels, tensors["value_weights"],
                         batch.decisions.global_features))
-                    # One scalar readback for the added validation statistics.
-                    totals.update(_cpu_scalar_sums(sums))
-                else:
-                    totals.update({key: float(value) for key, value in sums.items()})
+                accumulate_gpu(sums)
             elif progress_auxiliary is not None:
                 logits, values, predictions = learner.model.forward_with_progress(batch.decisions)
                 sums = progress_loss_sums(predictions, progress_targets(samples), tensors["value_weights"])
-                totals.update({key: float(value) for key, value in sums.items()})
+                accumulate_gpu(sums)
             elif auxiliary is None:
                 logits, values = learner.model(batch.decisions)
             else:
                 logits, values, score, turns = learner.model.forward_with_auxiliary(batch.decisions)
                 ys, yt = auxiliary_targets(samples, auxiliary)
-                et = turns - torch.as_tensor(yt, device=learner.device)
+                et = turns - copy_to_device(yt, learner.device)
                 weight = tensors["value_weights"]
-                totals.update(turns_sq_sum=float((et.square() * weight).sum()),
-                              turns_abs_sum=float((et.abs() * weight).sum()))
+                extra = {"turns_sq_sum": (et.square() * weight).sum(),
+                         "turns_abs_sum": (et.abs() * weight).sum()}
                 if auxiliary.score_loss_weight > 0:
-                    es = score - torch.as_tensor(ys, device=learner.device)
-                    totals.update(score_sq_sum=float((es.square() * weight).sum()),
-                                  score_abs_sum=float((es.abs() * weight).sum()))
+                    es = score - copy_to_device(ys, learner.device)
+                    extra["score_sq_sum"] = (es.square() * weight).sum()
+                    extra["score_abs_sum"] = (es.abs() * weight).sum()
+                accumulate_gpu(extra)
             terms = alphazero_loss_sums(logits, values, **tensors)
-            totals.update({k: float(getattr(terms, k)) for k in (
+            accumulate_gpu({k: getattr(terms, k) for k in (
                 "policy_ce_sum", "policy_weight_sum", "value_sq_sum", "value_weight_sum", "entropy_sum")})
             totals.update(label_statistics(batch))
             totals["positions"] += len(samples)
 
     chunk = []
-    for ref in refs:
-        chunk.append(index.cache.sample(games[(ref["round_index"], ref["game_id"])], ref["decision_index"]))
-        if len(chunk) == learner.config.validation_batch_size:
+    try:
+        for ref in refs:
+            chunk.append(index.cache.sample(games[(ref["round_index"], ref["game_id"])], ref["decision_index"]))
+            if len(chunk) == learner.config.validation_batch_size:
+                flush(chunk)
+                chunk = []
+        if chunk:
             flush(chunk)
-            chunk = []
-    if chunk:
-        flush(chunk)
-    learner.model.train(was_training)
+        if gpu_sums:
+            totals.update(_cpu_scalar_sums(gpu_sums))
+    finally:
+        learner.model.train(was_training)
     result = {**totals, **metric_ratios(totals)}
     result["total_loss"] = learner.config.policy_loss_weight * result["policy_loss"] + learner.config.value_loss_weight * result["value_loss"]
     if progress_auxiliary is not None:
@@ -335,18 +371,27 @@ def run(config, output, *, prepare_only=False, max_steps_this_session=None,
                 print("共享训练缓存 " + json.dumps(row, ensure_ascii=False), flush=True)
             drawer = batch_drawer if batch_drawer is not None else (
                 lambda rng: draw_training_batch(pool, None, rng, config.learner))
+            resolved_loaders = (
+                config.loader_workers
+                if config.loader_workers is not None
+                else (min(12, max(config.training_workers, (os.cpu_count() or config.training_workers) // 2))
+                      if len(index.split_games("train")) >= 1000 else config.training_workers)
+            )
             prefetch = SharedReadonlyPrefetch(index, drawer, config.training_workers,
                 progress=warmup_progress, value_auxiliary=(ValueAuxiliaryConfig(**config.value_auxiliary)
-                    if config.value_auxiliary is not None else None))
+                    if config.value_auxiliary is not None else None),
+                loader_workers=resolved_loaders)
             cleanup.callback(prefetch.close)
             write_json(output / "prefetch_progress.json", {"status": "ready", "workers": config.training_workers,
+                "loader_workers": resolved_loaders,
+                "loader_worker_pids": list(prefetch.loader_worker_pids),
                 "worker_pids": list(prefetch.train_worker_pids),
                 "payload_bytes": index.cache.bytes, "arena_bytes": prefetch.used_bytes,
                 "warmup_seconds": prefetch.warmup_seconds})
-            # Validation streams through its own small LRU and cannot evict the
-            # immutable shared training arena inherited by the workers.
+            # Validation uses its own cache sized to avoid re-decoding the
+            # validation split across repeated full-validation checkpoints.
             index = copy.copy(index)
-            index.cache = CompactGameCache(256 * 1024**2,
+            index.cache = CompactGameCache(config.validation_cache_mib * 1024**2,
                 continuation_auxiliary=prefetch.auxiliary, progress_targets=prefetch.progress_targets)
         checkpoints = output / "checkpoints"
         checkpoints.mkdir(exist_ok=True)
@@ -354,7 +399,8 @@ def run(config, output, *, prepare_only=False, max_steps_this_session=None,
         latest = saved[-1] if saved else checkpoints / "initial.pt"
         if latest.exists():
             learner = AlphazeroLearner.resume(latest, config.learner, replay_identity=identity,
-                                              round_index=0, round_steps_target=plan["steps_target"])
+                                              round_index=0, round_steps_target=plan["steps_target"],
+                                              compile_training=config.compile_training)
         else:
             learner = learner_initializer(config, identity, plan["steps_target"])
             learner.save(latest)
