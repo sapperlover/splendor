@@ -442,6 +442,13 @@ class SelfPlaySample:
         return slice(int(offsets[self.index]), int(offsets[self.index + 1]))
 
 
+class SampleKey(NamedTuple):
+    """Lightweight prefetch key: no array views or per-position dataclass."""
+    round_index: int
+    game_id: int
+    index: int
+
+
 @dataclass(frozen=True, slots=True)
 class SelfPlayBatch:
     decisions: EncodedDecisionBatch
@@ -460,7 +467,95 @@ class ValueBatch:
     value_weights: np.ndarray
 
 
+def _sample_parts(sample):
+    """Return (arrays, metadata, decision_index) for a sample or a fast entry."""
+    if isinstance(sample, SelfPlaySample):
+        return sample.arrays, sample.metadata, sample.index
+    arrays, metadata, index = sample
+    return arrays, metadata, int(index)
+
+
+def _candidate_slice(arrays, index: int) -> slice:
+    offsets = arrays["candidate_offsets"]
+    return slice(int(offsets[index]), int(offsets[index + 1]))
+
+
 def collate_selfplay_samples(samples: Sequence[SelfPlaySample]) -> SelfPlayBatch:
+    """Collate samples in one preallocated pass.
+
+    Accepts both ``SelfPlaySample`` objects and ``(arrays, metadata, index)``
+    tuples so the prefetch worker can skip per-position dataclass creation.
+    """
+    if not samples:
+        raise ValueError("cannot collate an empty self-play batch")
+    parts = [_sample_parts(sample) for sample in samples]
+    count = len(parts)
+    width = 0
+    for arrays, _metadata, index in parts:
+        candidate_slice = _candidate_slice(arrays, index)
+        width = max(width, candidate_slice.stop - candidate_slice.start)
+    candidates = np.zeros((count, width, FEATURE_SCHEMA.action_dim), dtype=np.float32)
+    mask = np.zeros((count, width), dtype=np.bool_)
+    targets = np.zeros((count, width), dtype=np.float32)
+    behaviors = np.zeros((count, width), dtype=np.float32)
+    first_arrays, _first_metadata, first_index = parts[0]
+    state = {}
+    for name in STATE_FIELDS:
+        sample0 = first_arrays[name][first_index]
+        state[name] = np.empty((count, *sample0.shape), dtype=sample0.dtype)
+    value_targets = np.empty(count, dtype=np.float32)
+    policy_weights = np.empty(count, dtype=np.float32)
+    value_weights = np.empty(count, dtype=np.float32)
+    references = [None] * count
+    for i, (arrays, metadata, index) in enumerate(parts):
+        candidate_slice = _candidate_slice(arrays, index)
+        n = candidate_slice.stop - candidate_slice.start
+        candidates[i, :n] = arrays["candidate_features"][candidate_slice]
+        mask[i, :n] = True
+        targets[i, :n] = arrays["policy_target"][candidate_slice]
+        behaviors[i, :n] = arrays["behavior_policy"][candidate_slice]
+        for name in STATE_FIELDS:
+            state[name][i] = arrays[name][index]
+        value_targets[i] = arrays["value_target"][index]
+        policy_weights[i] = arrays["policy_weight"][index]
+        value_weights[i] = arrays["value_weight"][index]
+        references[i] = {"game_id": int(metadata["game_id"]),
+                         "decision_index": int(arrays["decision_index"][index]),
+                         "player_id": int(arrays["player_id"][index])}
+    decisions = EncodedDecisionBatch(
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        **state,
+        candidate_features=candidates,
+        candidate_mask=mask,
+    )
+    return SelfPlayBatch(decisions, targets, behaviors, value_targets, policy_weights, value_weights, tuple(references))
+
+
+def collate_value_samples(samples: Sequence[SelfPlaySample]) -> ValueBatch:
+    """Collate only the state and value labels consumed by a detached value batch."""
+
+    if not samples:
+        raise ValueError("cannot collate an empty value batch")
+    parts = [_sample_parts(sample) for sample in samples]
+    count = len(parts)
+    first_arrays, _first_metadata, first_index = parts[0]
+    state = {}
+    for name in STATE_FIELDS:
+        sample0 = first_arrays[name][first_index]
+        state[name] = np.empty((count, *sample0.shape), dtype=sample0.dtype)
+    value_targets = np.empty(count, dtype=np.float32)
+    value_weights = np.empty(count, dtype=np.float32)
+    for i, (arrays, _metadata, index) in enumerate(parts):
+        for name in STATE_FIELDS:
+            state[name][i] = arrays[name][index]
+        value_targets[i] = arrays["value_target"][index]
+        value_weights[i] = arrays["value_weight"][index]
+    decisions = EncodedStateBatch(feature_schema_version=FEATURE_SCHEMA_VERSION, **state)
+    return ValueBatch(decisions, value_targets, value_weights)
+
+
+def _reference_collate_selfplay_samples(samples: Sequence[SelfPlaySample]) -> SelfPlayBatch:
+    """Original per-list collate retained for parity tests."""
     if not samples:
         raise ValueError("cannot collate an empty self-play batch")
     width = max(sample.candidate_slice.stop - sample.candidate_slice.start for sample in samples)
@@ -492,9 +587,8 @@ def collate_selfplay_samples(samples: Sequence[SelfPlaySample]) -> SelfPlayBatch
     )
 
 
-def collate_value_samples(samples: Sequence[SelfPlaySample]) -> ValueBatch:
-    """Collate only the state and value labels consumed by a detached value batch."""
-
+def _reference_collate_value_samples(samples: Sequence[SelfPlaySample]) -> ValueBatch:
+    """Original per-list value collate retained for parity tests."""
     if not samples:
         raise ValueError("cannot collate an empty value batch")
     decisions = EncodedStateBatch(

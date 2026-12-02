@@ -218,6 +218,23 @@ class PositionPool:
             ReplayReference(game.round_index, game.run_id, game.game_id, decision_index),
         )
 
+    def sample_keys(self, rng: DeterministicRng, count: int) -> list[tuple[SampleKey, ReplayReference]]:
+        """Draw deterministic sample keys without touching the replay cache."""
+        if self._size == 0:
+            raise ValueError(f"position pool {self.label!r} is empty")
+        from .selfplay_data import SampleKey
+        result = []
+        for _ in range(count):
+            position = rng.randbelow(self._size)
+            game_index = int(self._game_of_position[position])
+            game = self._games[game_index]
+            decision_index = int(position - self._starts[game_index])
+            result.append((
+                SampleKey(game.round_index, game.game_id, decision_index),
+                ReplayReference(game.round_index, game.run_id, game.game_id, decision_index),
+            ))
+        return result
+
 
 def _read_manifest(root: Path) -> dict[str, Any]:
     path = root / "manifest.json"

@@ -47,6 +47,7 @@ from .rng import DeterministicRng
 from .features import EncodedStateBatch
 from .selfplay_data import (SelfPlayBatch, SelfPlaySample, ValueBatch,
                             collate_selfplay_samples, collate_value_samples)
+from .training_timing import TrainingStepTiming, TrainingTimingWindow
 from .value_auxiliary import ValueAuxiliaryConfig, auxiliary_targets
 from .continuation_auxiliary import (ContinuationAuxiliaryConfig, continuation_targets,
     continuation_loss_sums, continuation_loss, continuation_metrics, continuation_gradient_tasks, continuation_config_identity)
@@ -428,11 +429,14 @@ class AlphazeroLearner:
         return prepared
 
     def _forward_policy_and_value(
-        self, decisions: Any, value_decisions: Any, *, wdl: bool = False
+        self, decisions: Any, value_decisions: Any, *, wdl: bool = False,
+        timing: TrainingStepTiming | None = None,
     ) -> tuple[Tensor, Tensor]:
         prepared = self.model._prepare(decisions)
         value_state = self._prepare_value_state(value_decisions)
         split = prepared.global_features.shape[0]
+        if timing is not None:
+            timing.mark("model_forward")
         if self._compiled_joint_fn is not None:
             fn = self._compiled_joint_wdl_fn if wdl else self._compiled_joint_fn
             return fn(*(getattr(prepared, name) for name in self._decision_fields),
@@ -582,6 +586,7 @@ class AlphazeroLearner:
         continuation_auxiliary: ContinuationAuxiliaryConfig | None = None,
         continuation_labels: dict[str, np.ndarray] | None = None,
         record_encoder_grad_norms: bool = False,
+        timing: TrainingStepTiming | None = None,
     ) -> dict[str, Any]:
         """Joint update with optional separate value samples and one global clip.
 
@@ -589,6 +594,8 @@ class AlphazeroLearner:
         the original shared-minibatch forward and update are unchanged.
         """
 
+        if timing is not None:
+            timing.mark("model_inputs")
         tensors = _torch_batch(batch, self.device)
         self.model.train()
         if (value_auxiliary is None) != (auxiliary_labels is None):
@@ -605,6 +612,8 @@ class AlphazeroLearner:
             raise ValueError("encoder task diagnostics require continuation supervision")
         joint_value = (value_batch is not None and continuation_auxiliary is None
                        and progress_auxiliary is None and self._supports_joint_value_encoding())
+        if timing is not None and not joint_value:
+            timing.mark("model_forward")
         if value_auxiliary is not None:
             if value_batch is not None:
                 raise ValueError("auxiliary offline fitting requires one shared minibatch")
@@ -613,13 +622,15 @@ class AlphazeroLearner:
             logits, values, score_prediction, turns_prediction = self.model.forward_with_auxiliary(batch.decisions)
         elif value_batch is not None:
             if joint_value:
-                logits, values = self._forward_policy_and_value(batch.decisions, value_batch.decisions)
+                logits, values = self._forward_policy_and_value(batch.decisions, value_batch.decisions, timing=timing)
             else:
                 logits = self._forward_policy_logits(batch.decisions)
                 # This value term is replaced by the separate batch below.
                 values = torch.zeros_like(tensors["value_targets"])
         else:
             logits, values = self.model(batch.decisions)
+        if timing is not None:
+            timing.mark("policy_loss")
         terms = alphazero_loss_sums(
             logits,
             (torch.zeros_like(tensors["value_targets"]) if value_batch is not None else values),
@@ -630,7 +641,11 @@ class AlphazeroLearner:
             value_weights=tensors["value_weights"],
         )
         if value_batch is not None:
+            if timing is not None:
+                timing.mark("value_targets")
             value_tensors = _torch_value_batch(value_batch, self.device)
+            if timing is not None:
+                timing.mark("value_loss_and_finite_checks")
             state_batch = decision_state_batch(value_batch.decisions)
             if continuation_auxiliary is not None:
                 values, continuation_predictions = self.model.value_with_continuation_from_state(state_batch)
@@ -685,8 +700,14 @@ class AlphazeroLearner:
         if record_encoder_grad_norms:
             encoder_parameters = self.model.shared_encoder_parameters()
             auxiliary_metrics.update(encoder_gradient_metrics(encoder_parameters, gradient_tasks))
+        if timing is not None:
+            timing.mark("backward")
         total.backward()
+        if timing is not None:
+            timing.mark("grad_clip")
         grad_norm_tensor = clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+        if timing is not None:
+            timing.mark("scalar_readback")
         names = ("policy_loss", "value_loss", "total_loss", "policy_entropy", "policy_weight_sum",
                  "value_weight_sum", "policy_ce_sum", "value_sq_sum", "entropy_sum")
         scalar_tensors = dict(zip(names, (terms.policy_loss, terms.value_loss, total, terms.entropy,
@@ -730,7 +751,11 @@ class AlphazeroLearner:
                     "references": [reference.to_dict() for reference in references],
                 },
             )
+        if timing is not None:
+            timing.mark("optimizer_step")
         self.optimizer.step()
+        if timing is not None:
+            timing.mark("host_metrics")
         self.round_train_step += 1
         self.total_train_step += 1
         if continuation_auxiliary is not None:
@@ -971,6 +996,7 @@ def run_training_round(
     encoder_grad_norm_every_steps: int = 0,
     batch_prefetch: Any = None,
     stop_condition: Callable[[], bool] | None = None,
+    training_timing: TrainingTimingWindow | None = None,
 ) -> dict[str, Any]:
     """Drive one round of optimizer steps and checkpoint every N updates."""
 
@@ -982,6 +1008,8 @@ def run_training_round(
         raise ValueError("encoder task diagnostics require continuation supervision")
     if joint_separate_batches and split_grad_norms is not None:
         raise ValueError("joint separate batches use the single global gradient limit")
+    if training_timing is not None and split_grad_norms is not None:
+        raise ValueError("stage timing requires the joint optimizer step")
     weighting_identity = asdict(policy_surprise_weighting) if policy_surprise_weighting is not None else None
     if learner.replay_identity.get("policy_surprise_weighting") != weighting_identity:
         raise ValueError("policy surprise weighting differs from checkpoint replay identity")
@@ -1028,14 +1056,21 @@ def run_training_round(
         batch_prefetch.start(learner.sampling_rng, session_target - learner.round_train_step)
     while learner.round_train_step < session_target and not (stop_condition and stop_condition()):
         cache_before = current_pool.cache_stats()
+        step_timing = (training_timing.start_step(learner.round_train_step + 1, session_steps)
+                       if training_timing is not None else None)
+        if step_timing is not None:
+            step_timing.mark("prefetch_wait" if batch_prefetch is not None else "draw_load", cuda=False)
         tick = time.perf_counter()
         if batch_prefetch is None:
             drawn = (batch_drawer(learner.sampling_rng) if batch_drawer is not None else
                      draw_training_batch(current_pool, history_pool, learner.sampling_rng, learner.config))
         else:
-            drawn, committed_rng, batch, value_batch, prefetched_labels, worker_seconds, worker_pid = batch_prefetch.next()
+            ready = batch_prefetch.next() if step_timing is None else batch_prefetch.next(timing=step_timing)
+            drawn, committed_rng, batch, value_batch, prefetched_labels, worker_seconds, worker_pid = ready
             learner.sampling_rng = DeterministicRng.restore(committed_rng)
         draw_seconds = time.perf_counter() - tick
+        if step_timing is not None:
+            step_timing.mark("collate", cuda=False)
         tick = time.perf_counter()
         weighting_stats = None
         if batch_prefetch is None:
@@ -1059,6 +1094,8 @@ def run_training_round(
                 step = learner.total_train_step + 1
                 if encoder_grad_norm_every_steps and (step == 1 or step % encoder_grad_norm_every_steps == 0):
                     progress_kwargs["record_encoder_grad_norms"] = True
+            if step_timing is not None:
+                progress_kwargs["timing"] = step_timing
             record = learner.train_step(batch, value_batch=value_batch, references=drawn.references, **progress_kwargs)
         else:
             if (value_batch is None) != (split_grad_norms is None):
@@ -1068,10 +1105,14 @@ def run_training_round(
                 auxiliary_kwargs = {"value_auxiliary": value_auxiliary,
                                     "auxiliary_labels": (auxiliary_targets(drawn.samples, value_auxiliary)
                                                          if batch_prefetch is None else prefetched_labels)}
+            if step_timing is not None:
+                auxiliary_kwargs["timing"] = step_timing
             record = (learner.train_step(batch, references=drawn.references, **auxiliary_kwargs) if value_batch is None else
                       learner.train_split_step(batch, value_batch, references=drawn.references,
                                                policy_max_grad_norm=split_grad_norms[0],
                                                value_max_grad_norm=split_grad_norms[1]))
+        if step_timing is not None:
+            step_timing.mark("end", cuda=False)
         update_seconds = time.perf_counter() - tick
         if weighting_stats is not None:
             record["policy_surprise_weighting"] = weighting_stats
@@ -1093,6 +1134,8 @@ def run_training_round(
         _append_jsonl(metrics_path, record)
         if reference_writer is not None:
             reference_writer.record_step(record)
+        if step_timing is not None:
+            training_timing.finish_step()
         if (learner.round_train_step % learner.config.checkpoint_every_steps == 0
                 or learner.round_train_step == session_target or learner.round_train_step in checkpoint_steps):
             tick = time.perf_counter()

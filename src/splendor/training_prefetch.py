@@ -24,12 +24,19 @@ import numpy as np
 from .compact_game_cache import DictionaryArray, compact
 from .continuation_auxiliary import ContinuationAuxiliaryConfig, continuation_targets, game_continuation_targets
 from .rng import DeterministicRng
-from .selfplay_data import (SelfPlaySample, collate_selfplay_samples,
-                            collate_value_samples, load_game)
+from .features import EncodedDecisionBatch, EncodedStateBatch
+from .selfplay_data import (SelfPlaySample, SelfPlayBatch, ValueBatch, STATE_FIELDS,
+                            collate_selfplay_samples, collate_value_samples, load_game)
 from .progress_auxiliary import game_progress_targets, progress_targets
 from .value_auxiliary import auxiliary_targets
 
 _worker_arena = None
+_worker_job_arena = None
+_worker_output_arena = None
+_worker_output_slot_bytes = 0
+_worker_output_capacity = 0
+_worker_index = -1
+_worker_result_slot = 0
 _worker_auxiliary = None
 _worker_entries = None
 _worker_progress = False
@@ -68,13 +75,32 @@ def _load_chunk(jobs):
     return [_load_game(job) for job in jobs]
 
 
-def _worker_init(arena_path, capacity, auxiliary, progress, value_auxiliary):
-    global _worker_arena, _worker_auxiliary, _worker_entries, _worker_progress, _worker_value_auxiliary
+def _worker_init(arena_path, capacity, job_path, job_capacity, result_path, result_capacity,
+                 result_slot_bytes, auxiliary, progress, value_auxiliary, worker_index):
+    global _worker_arena, _worker_job_arena, _worker_output_arena, _worker_output_slot_bytes
+    global _worker_output_capacity, _worker_index, _worker_result_slot
+    global _worker_auxiliary, _worker_entries, _worker_progress, _worker_value_auxiliary
     descriptor = os.open(arena_path, os.O_RDONLY)
     try:
         _worker_arena = mmap.mmap(descriptor, capacity, access=mmap.ACCESS_READ)
     finally:
         os.close(descriptor)
+    descriptor = os.open(job_path, os.O_RDONLY)
+    try:
+        _worker_job_arena = mmap.mmap(descriptor, job_capacity, access=mmap.ACCESS_READ)
+    finally:
+        os.close(descriptor)
+    _worker_output_arena = None
+    _worker_output_slot_bytes = int(result_slot_bytes)
+    _worker_output_capacity = int(result_capacity)
+    _worker_index = int(worker_index)
+    _worker_result_slot = 0
+    if result_path:
+        descriptor = os.open(result_path, os.O_RDWR)
+        try:
+            _worker_output_arena = mmap.mmap(descriptor, result_capacity)
+        finally:
+            os.close(descriptor)
     _worker_auxiliary = auxiliary
     _worker_progress = progress
     _worker_value_auxiliary = value_auxiliary
@@ -90,7 +116,8 @@ def _array_view(spec):
     return array
 
 
-def _sample(key, specification, decision_index):
+def _sample_entry(key, specification, decision_index):
+    """Return (arrays, metadata, decision_index) without a per-position dataclass."""
     entry = _worker_entries.get(key)
     if entry is None:
         if specification is None:
@@ -111,31 +138,99 @@ def _sample(key, specification, decision_index):
             _worker_entries.popitem(last=False)
     else:
         _worker_entries.move_to_end(key)
-    return SelfPlaySample(*entry, decision_index)
+    arrays, metadata = entry
+    return arrays, metadata, int(decision_index)
+
+
+def _sample(key, specification, decision_index):
+    arrays, metadata, index = _sample_entry(key, specification, decision_index)
+    return SelfPlaySample(arrays, metadata, index)
+
+def _sample_key(sample):
+    metadata = getattr(sample, "metadata", None)
+    if metadata is not None:
+        return int(metadata["round_index"]), int(metadata["game_id"]), int(sample.index)
+    return int(sample.round_index), int(sample.game_id), int(sample.index)
+
+
+def _job_entries(job):
+    offset, count, specs = job
+    keys = np.ndarray((count, 2), dtype=np.int64, buffer=_worker_job_arena, offset=offset)
+    indices = np.ndarray((count,), dtype=np.int64, buffer=_worker_job_arena, offset=offset + count * 16)
+    return [_sample_entry((int(keys[i, 0]), int(keys[i, 1])), specs[i], int(indices[i]))
+            for i in range(count)]
 
 
 def _prepare_batch(job):
-    policy_specs, value_specs = job
+    global _worker_result_slot
+    policy_job, value_job = job
     tick = time.perf_counter()
-    policy_samples = [_sample(*spec) for spec in policy_specs]
-    value_samples = None if value_specs is None else [_sample(*spec) for spec in value_specs]
-    policy = collate_selfplay_samples(policy_samples)
-    value = None if value_samples is None else collate_value_samples(value_samples)
+    if policy_job and isinstance(policy_job[0], int):
+        policy_entries = _job_entries(policy_job)
+        value_entries = None if value_job is None else _job_entries(value_job)
+    else:
+        policy_entries = [_sample_entry(*spec) for spec in policy_job]
+        value_entries = None if value_job is None else [_sample_entry(*spec) for spec in value_job]
+    policy = collate_selfplay_samples(policy_entries)
+    value = None if value_entries is None else collate_value_samples(value_entries)
     labels = None
     if _worker_auxiliary is not None:
-        labels = continuation_targets(value_samples, _worker_auxiliary)
+        labels = continuation_targets([SelfPlaySample(*entry) for entry in value_entries], _worker_auxiliary)
     elif _worker_progress:
-        labels = progress_targets(value_samples)
+        labels = progress_targets([SelfPlaySample(*entry) for entry in value_entries])
     elif _worker_value_auxiliary is not None:
-        labels = auxiliary_targets(policy_samples, _worker_value_auxiliary)
-    return policy, value, labels, time.perf_counter()-tick, os.getpid()
+        labels = auxiliary_targets([SelfPlaySample(*entry) for entry in policy_entries], _worker_value_auxiliary)
+    elapsed = time.perf_counter() - tick
+    if _worker_output_arena is None:
+        return policy, value, labels, elapsed, os.getpid()
+    base = ((_worker_index * 2) + _worker_result_slot) * _worker_output_slot_bytes
+    _worker_result_slot ^= 1
+    policy_desc = _write_batch(policy, base, _worker_output_slot_bytes)
+    used = 0
+    for _name, (offset, shape, dtype) in policy_desc["layout"].items():
+        used = max(used, offset + int(np.prod(shape)) * np.dtype(dtype).itemsize)
+    value_desc = None
+    if value is not None:
+        value_desc = _write_batch(value, base + used, _worker_output_slot_bytes - used)
+    return policy_desc, value_desc, labels, elapsed, os.getpid()
 
 
-def _serve_worker(connection, work, initializer, initargs):
+def _batch_layout(batch):
+    arrays = {}
+    version = batch.decisions.feature_schema_version
+    for name in STATE_FIELDS:
+        arrays[f"decisions.{name}"] = getattr(batch.decisions, name)
+    for name in ("candidate_features", "candidate_mask"):
+        if hasattr(batch.decisions, name):
+            arrays[f"decisions.{name}"] = getattr(batch.decisions, name)
+    for name in ("policy_targets", "behavior_policies", "value_targets", "policy_weights", "value_weights"):
+        if hasattr(batch, name):
+            arrays[name] = getattr(batch, name)
+    return version, arrays
+
+
+def _write_batch(batch, base, capacity):
+    version, arrays = _batch_layout(batch)
+    offset = 0
+    layout = {}
+    for name, array in arrays.items():
+        offset = (offset + 7) // 8 * 8
+        nbytes = array.nbytes
+        if offset + nbytes > capacity:
+            raise ValueError(f"shared result batch exceeds slot capacity at {name}")
+        view = np.ndarray(array.shape, dtype=array.dtype, buffer=_worker_output_arena, offset=base + offset)
+        view[...] = array
+        layout[name] = (offset, tuple(array.shape), array.dtype.str)
+        offset += nbytes
+    return {"base": base, "version": version, "layout": layout,
+            "references": tuple(getattr(batch, "references", ()))}
+
+
+def _serve_worker(connection, work, initializer, initargs, worker_index):
     with connection:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         if initializer is not None:
-            initializer(*initargs)
+            initializer(*initargs, worker_index)
         while True:
             try:
                 job = connection.recv()
@@ -174,7 +269,7 @@ class _OrderedWorkerPool:
             for index in range(workers):
                 parent, child = context.Pipe()
                 process = context.Process(name=f"{name}-{index+1}", target=_serve_worker,
-                                          args=(child, work, initializer, initargs))
+                                          args=(child, work, initializer, initargs, index))
                 try:
                     process.start()
                 except BaseException:
@@ -378,9 +473,30 @@ class SharedReadonlyPrefetch:
                                       "payload_bytes": self.cache.bytes, "arena_bytes": self.used_bytes,
                                       "seconds": time.perf_counter()-started})
             arena_path = f"/proc/{os.getpid()}/fd/{self.descriptor}"
+            self.job_slot_bytes = 1 << 20
+            self.job_capacity = workers * self.job_slot_bytes
+            self.job_descriptor = _anonymous_file(self.job_capacity)
+            self.job_arena = mmap.mmap(self.job_descriptor, self.job_capacity)
+            job_path = f"/proc/{os.getpid()}/fd/{self.job_descriptor}"
+            self.legacy_job = os.environ.get("SPLENDOR_LEGACY_PREFETCH_JOB") == "1"
+            self.legacy_output = os.environ.get("SPLENDOR_LEGACY_OUTPUT_JOB") == "1"
+            if self.legacy_output:
+                self.result_slot_bytes = 0
+                self.result_capacity = 0
+                self.result_descriptor = None
+                self.result_arena = None
+                result_path = ""
+            else:
+                self.result_slot_bytes = 1 << 25
+                self.result_capacity = workers * 2 * self.result_slot_bytes
+                self.result_descriptor = _anonymous_file(self.result_capacity)
+                self.result_arena = mmap.mmap(self.result_descriptor, self.result_capacity)
+                result_path = f"/proc/{os.getpid()}/fd/{self.result_descriptor}"
             self.pool = _OrderedWorkerPool(workers, _prepare_batch, name="training-prefetch",
                 initializer=_worker_init,
-                initargs=(arena_path, self.cache.max_bytes, self.auxiliary, self.progress_targets, value_auxiliary))
+                initargs=(arena_path, self.cache.max_bytes, job_path, self.job_capacity,
+                          result_path, self.result_capacity, self.result_slot_bytes,
+                          self.auxiliary, self.progress_targets, value_auxiliary))
             self.sent_specifications = [OrderedDict() for _ in range(workers)]
             self.train_worker_pids = self.pool.pids
         except BaseException:
@@ -426,7 +542,8 @@ class SharedReadonlyPrefetch:
         cache = self.sent_specifications[worker]
         result = []
         for sample in samples:
-            key = (int(sample.metadata["round_index"]), int(sample.metadata["game_id"]))
+            round_index, game_id, decision_index = _sample_key(sample)
+            key = (round_index, game_id)
             cached = cache.get(key)
             if cached is None:
                 cached = self.specifications[key]
@@ -440,23 +557,93 @@ class SharedReadonlyPrefetch:
                 cache.move_to_end(key)
                 self.spec_cache_hits += 1
                 specification = None
-            result.append((key, specification, sample.index))
+            result.append((key, specification, decision_index))
         return result
+
+    def _sample_job(self, worker, samples, base):
+        cache = self.sent_specifications[worker]
+        count = len(samples)
+        keys = np.empty((count, 2), dtype=np.int64)
+        indices = np.empty(count, dtype=np.int64)
+        specs = []
+        for i, sample in enumerate(samples):
+            round_index, game_id, decision_index = _sample_key(sample)
+            key = (round_index, game_id)
+            keys[i, 0] = round_index
+            keys[i, 1] = game_id
+            indices[i] = decision_index
+            cached = cache.get(key)
+            if cached is None:
+                cached = self.specifications[key]
+                cache[key] = cached
+                self.spec_bytes_sent += len(cached)
+                self.specs_sent += 1
+                if len(cache) > 1024:
+                    cache.popitem(last=False)
+                specification = cached
+            else:
+                cache.move_to_end(key)
+                self.spec_cache_hits += 1
+                specification = None
+            specs.append(specification)
+        key_view = np.ndarray((count, 2), dtype=np.int64, buffer=self.job_arena, offset=base)
+        index_view = np.ndarray((count,), dtype=np.int64, buffer=self.job_arena, offset=base + count * 16)
+        key_view[...] = keys
+        index_view[...] = indices
+        return (base, count, specs)
 
     def _submit(self):
         drawn = self.drawer(self.rng)
 
         def prepare(worker):
-            return (self._sample_specs(worker, drawn.samples),
-                    None if drawn.value_samples is None else self._sample_specs(worker, drawn.value_samples))
+            if self.legacy_job:
+                return (self._sample_specs(worker, drawn.samples),
+                        None if drawn.value_samples is None else self._sample_specs(worker, drawn.value_samples))
+            base = worker * self.job_slot_bytes
+            policy_job = self._sample_job(worker, drawn.samples, base)
+            value_job = None
+            if drawn.value_samples is not None:
+                value_job = self._sample_job(worker, drawn.value_samples, base + len(drawn.samples) * 24)
+            return (policy_job, value_job)
 
         task = self.pool.submit(None, prepare=prepare)
         self.pending.append((drawn, self.rng.snapshot(), task))
         self.remaining -= 1
 
-    def next(self):
+    def _decode_batch(self, desc):
+        arrays = {name: np.ndarray(shape, dtype=np.dtype(dtype), buffer=self.result_arena,
+                                   offset=desc["base"] + offset)
+                  for name, (offset, shape, dtype) in desc["layout"].items()}
+        decisions = EncodedDecisionBatch(
+            feature_schema_version=desc["version"],
+            **{name: arrays[f"decisions.{name}"] for name in STATE_FIELDS},
+            candidate_features=arrays["decisions.candidate_features"],
+            candidate_mask=arrays["decisions.candidate_mask"])
+        return SelfPlayBatch(decisions, arrays["policy_targets"], arrays["behavior_policies"],
+                             arrays["value_targets"], arrays["policy_weights"],
+                             arrays["value_weights"], tuple(desc["references"]))
+
+    def _decode_value(self, desc):
+        arrays = {name: np.ndarray(shape, dtype=np.dtype(dtype), buffer=self.result_arena,
+                                   offset=desc["base"] + offset)
+                  for name, (offset, shape, dtype) in desc["layout"].items()}
+        decisions = EncodedStateBatch(
+            feature_schema_version=desc["version"],
+            **{name: arrays[f"decisions.{name}"] for name in STATE_FIELDS})
+        return ValueBatch(decisions, arrays["value_targets"], arrays["value_weights"])
+
+    def next(self, *, timing=None):
+        """Return the next batch. Consume shared result views before fetching again."""
         drawn, committed_rng, task = self.pending[0]
-        batch, value_batch, labels, worker_seconds, pid = task.result()
+        result = task.result()
+        if self.legacy_output:
+            batch, value_batch, labels, worker_seconds, pid = result
+        else:
+            policy_desc, value_desc, labels, worker_seconds, pid = result
+            batch = self._decode_batch(policy_desc)
+            value_batch = None if value_desc is None else self._decode_value(value_desc)
+        if timing is not None:
+            timing.mark("draw_submit", cuda=False)
         self.pending.popleft()
         if self.remaining:
             self._submit()
@@ -484,6 +671,20 @@ class SharedReadonlyPrefetch:
             self.pool = None
         self.pending.clear()
         self.specifications.clear()
+        job_arena, job_descriptor = getattr(self, "job_arena", None), getattr(self, "job_descriptor", None)
+        self.job_arena = None
+        self.job_descriptor = None
+        if job_arena is not None:
+            job_arena.close()
+        if job_descriptor is not None:
+            os.close(job_descriptor)
+        result_descriptor = getattr(self, "result_descriptor", None)
+        # NumPy views own a reference to their mmap base. Let the last view
+        # release it instead of unmapping memory that the caller can still read.
+        self.result_arena = None
+        self.result_descriptor = None
+        if result_descriptor is not None:
+            os.close(result_descriptor)
         if self.arena is None or retain_bytes == 0 or not self.cache._entries:
             self.cache._entries.clear()
             self.cache._bytes = 0

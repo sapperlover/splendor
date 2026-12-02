@@ -1,5 +1,7 @@
 # 搜索预算随机化、Forced Playouts 与 Policy Target Pruning
 
+2026-12-02，混合预算 λ 在线分支可启用 FP/PTP。256×4 对照的实验组仅在高预算 S256N4（总 1,024）采集步启用 `k=1.0` 和标签裁剪，policy 读取裁剪后标签，λ 读取原始 W/N。 [四组自迭代命令](value_outcome_zh-CN.md#2564-两轮采集对照)
+
 2026-10-25新增[离线policy辅助模型起点的60k分支](../../artifacts/entity_attention_policy140221_r31_r37_p60k_iteration_20261025/README.md)。`random_budget_iteration`现支持按一基历史轮号映射局数，以及显式`initial_history_eviction=true`允许首批超容量按原机制淘汰；旧默认仍拒绝。配置`continuation_auxiliary`将模型头、原标签、缓存、replay身份与训练loss接通，主policy历史固定25%子集／新局配额不改。该新分支继续辅助0.15并固定对raw R37，已训练12轮、greedy66.075%，第12轮搜索973/1000局后中断。在线driver现于完整轮final保存后释放训练LRU及采样引用，通过GC／glibc malloc_trim归还空闲页；当前入口已接入独立发布，旧冻结发布保留。完整留出面板和小型policy资格索引仍常驻，下一轮训练需冷加载。见[发布与验证](../../artifacts/entity_attention_policy140221_r31_r37_p60k_iteration_20261025/cache_release_20261025/README.md)及[平台分析](../../artifacts/entity_attention_policy140221_r31_r37_p60k_iteration_20261025/plateau_review_20261025/results.md)；本次未恢复正式运行。
 
 2026-10-23当前R31在线保存策略改为500步周期点＋0／100／250／500／1000／2000／3000固定点；当前在线／近期离线停写双份抽样与逐步明细，主指标继续逐步记录。采集与评测预算不因记录策略改变，见[训练产物规则](training_artifacts_zh-CN.md)。

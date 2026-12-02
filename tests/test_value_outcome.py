@@ -1,5 +1,6 @@
 from dataclasses import asdict, replace
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -184,10 +185,34 @@ def test_worker_pool_and_serial_updates_are_identical(mixed,tmp_path,monkeypatch
     run(config,serial)
     if objective.endswith('_lambda'):
         run(replace(config,training_workers=4),shared,max_steps_this_session=3)
-    run(replace(config,training_workers=4),shared)
+    first = 5 if objective.endswith('_lambda') else 2
+    train_step = entry.OutcomeLearner.train_step
+
+    def check_publication(learner, *args, **kwargs):
+        if learner.round_train_step == first:
+            assert not list((shared / 'training_profiles').glob('*.json'))
+        if learner.round_train_step == first + 1:
+            reports = list((shared / 'training_profiles').glob('*.json'))
+            assert len(reports) == 1
+            assert [row['step'] for row in read_json(reports[0])['steps']] == [first, first + 1]
+        return train_step(learner, *args, **kwargs)
+
+    monkeypatch.setattr(entry.OutcomeLearner, 'train_step', check_publication)
+    result = run(replace(config, training_workers=4), shared, profile_steps=2, profile_warmup_steps=1)
     assert_same_checkpoint(serial/'checkpoints/final.pt',shared/'checkpoints/final.pt')
     assert read_json(shared/'prefetch_progress.json')['workers']==4
     assert read_json(shared/'prefetch_progress.json')['arena_bytes']<config.cache_mib*1024**2
+    assert not (serial / 'training_profiles').exists()
+    profile = read_json(Path(result['training_profile']))
+    assert profile['sampled_steps'] == 2
+    assert [row['step'] for row in profile['steps']] == [first, first + 1]
+    for row in profile['steps']:
+        assert not row['cuda_stream_ms']
+        assert set(row['host_ms']) == {
+            'prefetch_wait', 'draw_submit', 'collate', 'model_inputs', 'model_forward',
+            'policy_loss', 'value_targets', 'value_loss_and_finite_checks', 'backward',
+            'grad_clip', 'scalar_readback', 'optimizer_step', 'host_metrics',
+        }
 
 
 def test_prepare_does_not_allocate_model_or_start_training(mixed,tmp_path,monkeypatch):
@@ -380,6 +405,23 @@ def test_archived_generation_has_no_model_and_training_resumes_with_same_masks(a
     monkeypatch.setattr(entry,'initialize',original)
     run(cfg,full)
     run(replace(cfg,training_workers=4),resumed,max_steps_this_session=3)
+    resumed_cfg = replace(cfg, training_workers=4)
+    capped = run(resumed_cfg, resumed, stop_at_step=4)
+    assert capped == {'status': 'incomplete', 'step': 4}
+    assert sorted(p.stem for p in (resumed / 'checkpoints').glob('step-*.pt')) == [
+        'step-000000002', 'step-000000003', 'step-000000004',
+    ]
+    from splendor.offline_scratch import select_checkpoint
+    with pytest.raises(ValueError, match='reached validation step'):
+        select_checkpoint(resumed_cfg, resumed, input_preparer=prepare_inputs, through_step=6)
+    selected = select_checkpoint(resumed_cfg, resumed, input_preparer=prepare_inputs, through_step=4)
+    assert selected['through_step'] == 4
+    assert [row['step'] for row in selected['candidates']] == [2, 4]
+    assert (resumed / 'selection_through_4.json').is_file()
+    assert not (resumed / 'selection.json').exists()
+    with monkeypatch.context() as patch:
+        patch.setattr(entry, 'SharedReadonlyPrefetch', lambda *_a, **_kw: pytest.fail('rebuilt training cache at cap'))
+        assert run(resumed_cfg, resumed, stop_at_step=4) == capped
     run(replace(cfg,training_workers=4),resumed)
     assert_same_checkpoint(full/'checkpoints/final.pt',resumed/'checkpoints/final.pt')
     assert (folder/'manifest.json').read_bytes()==frozen

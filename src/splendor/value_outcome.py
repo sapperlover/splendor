@@ -164,18 +164,20 @@ class OutcomeLearner(AlphazeroLearner):
     outcome_target_source = 'network'
     outcome_teacher_step = None
 
-    def train_step(self, batch, *, references, value_batch=None, **kwargs):
+    def train_step(self, batch, *, references, value_batch=None, timing=None, **kwargs):
         wdl = self.model.config.architecture == 'entity_attention_wdl_v1'
         if not wdl and self.outcome_targets is None:
-            return super().train_step(batch, references=references, value_batch=value_batch, **kwargs)
+            return super().train_step(batch, references=references, value_batch=value_batch, timing=timing, **kwargs)
         if kwargs or value_batch is None:
             raise ValueError('Outcome fitting requires separate batches and no auxiliary objectives')
+        if timing is not None:
+            timing.mark("model_inputs")
         self.model.train()
         p = _torch_batch(batch, self.device)
         joint_value = self._supports_joint_value_encoding()
         if joint_value:
             actor_logits, value_output = self._forward_policy_and_value(
-                batch.decisions, value_batch.decisions, wdl=wdl)
+                batch.decisions, value_batch.decisions, wdl=wdl, timing=timing)
             if wdl:
                 outcome_logits = value_output
                 probabilities = outcome_logits.softmax(-1)
@@ -183,7 +185,11 @@ class OutcomeLearner(AlphazeroLearner):
             else:
                 values = value_output
         else:
+            if timing is not None:
+                timing.mark("model_forward")
             actor_logits = self._forward_policy_logits(batch.decisions)
+        if timing is not None:
+            timing.mark("policy_loss")
         terms = alphazero_loss_sums(actor_logits, torch.zeros_like(p['value_targets']), **p)
         if wdl and not joint_value:
             outcome_logits = self._forward_wdl_logits_from_state(value_batch.decisions)
@@ -192,6 +198,8 @@ class OutcomeLearner(AlphazeroLearner):
             labels = terminal_one_hot(value_batch.value_targets)
         elif not wdl and not joint_value:
             values = self._forward_value_from_state(value_batch.decisions)
+        if timing is not None:
+            timing.mark("value_targets")
         if wdl:
             labels = terminal_one_hot(value_batch.value_targets)
         if self.outcome_targets is not None:
@@ -206,6 +214,8 @@ class OutcomeLearner(AlphazeroLearner):
         if self.outcome_target_mask is not None:
             readback["outcome_mask"] = self.outcome_target_mask[ids]
         moved = _packed_to_device(readback, self.device)
+        if timing is not None:
+            timing.mark("value_loss_and_finite_checks")
         target = moved["target"]
         weight = moved["weight"]
         train_weight = weight
@@ -224,8 +234,14 @@ class OutcomeLearner(AlphazeroLearner):
         finite = torch.isfinite(outcome_logits).all() if wdl else torch.isfinite(values).all()
         finite_forward = torch.isfinite(actor_logits).all() & finite & torch.isfinite(total)
         self.optimizer.zero_grad(set_to_none=True)
+        if timing is not None:
+            timing.mark("backward")
         total.backward()
+        if timing is not None:
+            timing.mark("grad_clip")
         norm_tensor = clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+        if timing is not None:
+            timing.mark("scalar_readback")
         sums = _cpu_scalar_sums(dict(
             _finite_forward=finite_forward.to(dtype=torch.float32),
             _grad_norm=norm_tensor,
@@ -240,7 +256,11 @@ class OutcomeLearner(AlphazeroLearner):
             raise NonFiniteTrainingError('Nonfinite outcome update', details={'step': self.round_train_step})
         if not np.isfinite(norm):
             raise NonFiniteTrainingError('Nonfinite outcome gradient', details={'step': self.round_train_step})
+        if timing is not None:
+            timing.mark("optimizer_step")
         self.optimizer.step()
+        if timing is not None:
+            timing.mark("host_metrics")
         self.round_train_step += 1
         self.total_train_step += 1
         sums.update(label_statistics(batch))

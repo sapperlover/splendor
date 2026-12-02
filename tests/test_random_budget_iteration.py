@@ -80,6 +80,19 @@ def test_online_pipeline_uses_4090d_collection_and_evaluation_presets():
     assert "source_cloud_4090d_20261130" in launcher
 
 
+def test_round_evaluation_default_keeps_explicit_historical_panels():
+    root = Path(__file__).resolve().parents[1]
+    raw = json.loads(
+        (root / "configs/entity_attention_v1/lambda161924_fpu_p60k_iteration_20261124.json").read_text())
+    assert iteration.Config.from_dict(raw).greedy_evaluation["pairs"] == 1000
+    raw["greedy_evaluation"].pop("pairs")
+    raw["search_evaluation"].pop("pairs")
+    raw.pop("search_evaluation_every_rounds")
+    cfg = iteration.Config.from_dict(raw)
+    assert cfg.greedy_evaluation["pairs"] == cfg.search_evaluation["pairs"] == 2000
+    assert cfg.search_evaluation_every_rounds == 1
+
+
 def test_greedy_pool_and_validation_batch_updates_preserve_training_identity():
     import copy
     root = Path(__file__).resolve().parents[1]
@@ -140,9 +153,17 @@ def archive(root, round_index, game_id, *, mixed=False, run_id=None, teacher_sha
     if teacher_sha is not None:
         metadata.update(data_schema=DATA_SCHEMA_V3, status="natural_terminal", decision_count=4,
             checkpoint_sha256=teacher_sha, search_training={"search_config": {"simulations": 16}})
-        visits = target[np.newaxis, :].astype(np.int32)
-        arrays.update(valid_world_count=np.ones(4, dtype=np.int8), per_world_root_visit_counts=visits,
-                      per_world_root_value_sums=visits * (-0.25 * (round_index + 1)))
+        raw = np.zeros(width, dtype=np.int32)
+        raw[:2] = (7, 3)
+        pruned = np.zeros(width, dtype=np.int32)
+        pruned[0] = 4
+        forced = np.zeros(width, dtype=np.int32)
+        forced[0] = 1
+        arrays.update(valid_world_count=np.ones(4, dtype=np.int8),
+            per_world_root_visit_counts=np.tile(raw, 4)[np.newaxis, :],
+            per_world_root_value_sums=(np.tile(raw, 4) * (-0.25 * (round_index + 1)))[np.newaxis, :],
+            per_world_policy_target_counts=np.tile(pruned, 4)[np.newaxis, :],
+            per_world_forced_playouts=np.tile(forced, 4)[np.newaxis, :])
     arrays["metadata_json"] = np.frombuffer(json.dumps(metadata).encode(), dtype=np.uint8)
     np.savez_compressed(path, **arrays)
     stat = path.stat()
@@ -217,6 +238,27 @@ def driver_case(tmp_path, monkeypatch, *, outcome_lambda=None):
     return cfg
 
 
+def test_seeded_online_window_keeps_fifo(tmp_path, monkeypatch):
+    cfg = driver_case(tmp_path, monkeypatch)
+    path = Path(cfg.history_manifest["path"])
+    with path.open("a") as manifest:
+        for game_id in range(2):
+            manifest.write(json.dumps(archive(tmp_path / "recent", 1, game_id)) + "\n")
+    cfg = replace(cfg, last_round=2, initial_history_eviction=True, initial_history_is_online=True,
+                  initial_collection_run_id="shared-first-round",
+                  history_manifest={"path": str(path), "sha256": sha256(path)})
+    assert iteration.Config.from_dict(cfg.to_dict()) == cfg
+    assert iteration.check(cfg)[1]["first_new_policy_fraction"] == 1.0
+    state = iteration.run(cfg, tmp_path / "fork", rounds=2)
+    for r, entry in enumerate(state["completed_rounds"]):
+        snapshot = json.loads(Path(entry["snapshot"]["path"]).read_text())
+        assert {game["round_index"] for game in snapshot["games"]} == {r + 1, r + 2}
+        assert {game["round_index"] for game in snapshot["evicted_games"]} == {r}
+        assert snapshot["policy_new_fraction"] == 1.0
+        collection = json.loads((Path(entry["snapshot"]["path"]).parent / "collection_config.json").read_text())
+        assert collection["config"]["run_id"] == ("shared-first-round" if r == 0 else "tiny-round-001")
+
+
 def holdout_settings(tmp_path, records):
     manifest = {"protocol": HOLDOUT_PROTOCOL,
         "games": [{**g, "archive_sha256": sha256(Path(g["path"]))} for g in records]}
@@ -275,6 +317,58 @@ def test_online_lambda_resumes_and_reuses_labels_from_each_collection(tmp_path, 
     assert a.sampling_rng_state == b.sampling_rng_state
     assert all(torch.equal(a.model_state_dict[key], value) for key, value in b.model_state_dict.items())
     assert a.replay_identity["outcome_targets_digest"] == _digest(second)
+
+
+def test_online_lambda_accepts_forced_pruning_with_mixed_budget(tmp_path, monkeypatch):
+    cfg = driver_case(tmp_path, monkeypatch, outcome_lambda=0.8)
+    search = {"simulations": 1024, "determinizations": 4, "c_puct": 1.0,
+              "fpu_reduction": 0.3, "forced_playouts": 1.0, "policy_target_pruning": True}
+    cfg = replace(cfg, selfplay=replace(
+        cfg.selfplay, search_config=search,
+        budget_randomization={"low_simulations": 128, "low_probability": 0.75,
+                              "low_determinizations": 1},
+    ))
+    assert iteration.Config.from_dict(cfg.to_dict()) == cfg
+    with pytest.raises(ValueError, match="online lambda"):
+        replace(cfg, outcome_lambda=None)
+
+    root = tmp_path / "forced_pruning"
+    state = iteration.run(cfg, root, rounds=1)
+    assert len(state["completed_rounds"]) == 1
+    stage = root / "rounds/round-000"
+    frozen = json.loads((stage / "collection_config.json").read_text())["config"]
+    assert {name: frozen["search_config"][name] for name in (
+        "simulations", "determinizations", "forced_playouts", "policy_target_pruning", "fpu_reduction",
+    )} == {"simulations": 1024, "determinizations": 4, "forced_playouts": 1.0,
+           "policy_target_pruning": True, "fpu_reduction": 0.3}
+    assert frozen["budget_randomization"] == {
+        "low_simulations": 128, "low_probability": 0.75, "low_determinizations": 1}
+
+    first = json.loads((stage / "lambda_targets.json").read_text())
+    source = json.loads(Path(first["sources"][-1]["path"]).read_text())
+    np.testing.assert_allclose(np.load(Path(first["sources"][-1]["path"]).with_name("targets.npy")),
+                               [0.268, 0.46, 0.7, 1.0])
+    snapshot = json.loads((stage / "replay_snapshot.json").read_text())
+    identity = source["identity"]
+    game = next(g for g in snapshot["games"] if g["split"] == "train"
+                and g["round_index"] == identity["round_index"] and g["run_id"] == identity["run_id"])
+    with np.load(game["path"]) as archive:
+        width = int(archive["candidate_offsets"][1])
+        raw = archive["per_world_root_visit_counts"][0, :width]
+        pruned = archive["per_world_policy_target_counts"][0, :width]
+        policy = archive["policy_target"][:width]
+        weights = archive["policy_weight"]
+    assert not np.array_equal(raw, pruned)
+    np.testing.assert_allclose(policy, pruned / pruned.sum())
+    assert weights.tolist() == [1.0, 0.0, 0.0, 0.0]
+
+    index = make_index({"games": [game]}, 1024**2)
+    pool = iteration.PolicyPool(index.games, index.cache)
+    batch = collate_selfplay_samples([pool.sample(DeterministicRng(1))[0]])
+    np.testing.assert_allclose(batch.policy_targets[0, :width], policy)
+    with pytest.raises(ValueError, match="identical frozen algorithm"):
+        iteration.run(replace(cfg, selfplay=replace(
+            cfg.selfplay, search_config={**search, "forced_playouts": 2.0})), root, rounds=2)
 
 
 def test_four_worker_prefetch_matches_serial_and_records_concurrent_decode(tmp_path, monkeypatch):

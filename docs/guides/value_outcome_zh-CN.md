@@ -11,6 +11,30 @@
 - `lambda_targets/<来源>/manifest.json` 记录教师 SHA、采集搜索配置、训练局索引和两个 `.npy` 的 SHA。原局档案是标签来源，旧 V3 省略的 `fpu_reduction` 按关闭解释。
 - `rounds/round-NNN/lambda_targets.json` 固定活动 Train 池和标签文件，记录整体及各来源覆盖率。训练 checkpoint 绑定该清单摘要，恢复时核对并复用原标签。逐步 `lambda_train_mse` 是实际 value 训练目标误差，`value_loss` 仍记录真实终局误差。
 
+### 256×4 两轮采集对照
+
+四组共用 101,397 步的 256×4 checkpoint 及其 AdamW／采样 RNG，起点也是两轮的固定评测对手。历史为 λ 在线最后三个完成采集的 `round-009…011`（0 基数据轮 102–104），共 30,000 局。回放容量 30,000 局，每轮淘汰最老的 10,000 局。每轮采集 10,000 局后更新 4,000 步，沿用 `lr=2e-5`、λ=0.8、policy/value 各 B256、4 个训练 worker、12 个解码 worker，以及近期的固定六轮留出。
+
+| 启动脚本 | 75% 低预算 | 25% 高预算 | FP/PTP |
+| --- | --- | --- | --- |
+| `run_256x4_online_baseline_20261202.py` | S128N1，总 128 | S256N4，总 1,024 | 关闭 |
+| `run_256x4_online_fp_ptp_20261202.py` | S128N1，总 128 | S256N4，总 1,024 | 高预算 `k=1.0`，裁剪开启 |
+| `run_256x4_online_low_s256n1_20261202.py` | S256N1，总 256 | S256N4，总 1,024 | 关闭 |
+| `run_256x4_online_high_s1024n4_20261202.py` | S128N1，总 128 | S1024N4，总 4,096 | 关闭 |
+
+从云端现有仓库根执行。四条命令各完整运行两轮，重跑同一条会恢复该组。附加 `--dry-run` 打印配置，附加 `--check` 核对冻结输入，两者都不启动采集或训练。另一份现有源码可通过 `--data-root` 引用有完整输入的仓库。
+
+```bash
+conda run --no-capture-output -n splendor python scripts/run_256x4_online_baseline_20261202.py
+conda run --no-capture-output -n splendor python scripts/run_256x4_online_fp_ptp_20261202.py
+conda run --no-capture-output -n splendor python scripts/run_256x4_online_low_s256n1_20261202.py
+conda run --no-capture-output -n splendor python scripts/run_256x4_online_high_s1024n4_20261202.py
+```
+
+每轮先跑 GPU eager W14 零搜索 Greedy，再跑双方 `fpu_reduction=0.3`、`c_puct=1.0` 的 S128N1（每方总 128），每组 2,000 pair／4,000 局，两个面板均为 4,000 活跃局上限。四组和两轮共用开局种子 61700000–61701999。训练结果与评测放在本仓库的 `runs/entity_attention_256x4_online_*_p30k_20261202/`。单卡上的四组依次执行。
+
+新版基线首轮可从原 60k 基线 `runs/entity_attention_256x4_online_baseline_20261202/rounds/round-000/selfplay/` 接手采集。启动时核对首轮采集指纹，复制已提交的完整对局和对应重试记录到新目录，再补齐缺局。首轮保留原采集 ID，第二轮使用 30k 分支自己的 ID。训练从共同起点按 30k 回放池开始。原 60k 基线若仍在占用同一张卡，可停下该进程后再运行新版命令。
+
 ### λ161924 与 FPU 的 60k 分支
 
 启动器使用 [固定配置](../../configs/entity_attention_v1/lambda161924_fpu_p60k_iteration_20261124.json)，从 161924 步继承模型、AdamW 和 RNG。初始历史为近期 60k 局，每轮采 10k、回放容量 60k、学习率 `2e-5`、`historical_policy_fraction=1.0`。采集使用 `r=0.3, c_puct=1.0`、75% S128N1（总 128）、25% S256N4（总 1024）。

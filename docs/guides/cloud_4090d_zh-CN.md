@@ -4,6 +4,8 @@
 
 ## 自迭代
 
+新建自迭代的轮末评测默认两组各 2,000 pair。Greedy 使用 GPU eager W14 和 A4000，双方 FPU S128N1 使用已测的搜索配置 A4000。下表为原 λ161924 分支的已冻结执行参数。 [256×4 新分支命令](value_outcome_zh-CN.md#2564-两轮采集对照)
+
 | 阶段 | 执行设置 |
 | --- | --- |
 | 每轮采集 10,000 局 | W12、2,000 活跃局、B500、local microbatch 128、等批 5 ms、FP32/native-cudagraph。推理流水线和共享请求各 2 槽，batch 桶 `[64,128,256,500]`、候选桶 `[16,32,48,64]` |
@@ -17,15 +19,16 @@
 
 ## 独立评测
 
-| Pair 数 | 局数 | GPU greedy | 搜索 | `--summary-every` |
-| --- | ---: | --- | --- | ---: |
-| 1,000 | 2,000 | eager W14 | compiled W12 | 200 |
-| 4,000 | 8,000 | eager W14 | compiled W12 | 500 |
-| 10,000 | 20,000 | eager W14 | compiled W12 | 1,000 |
+| Pair 数 | 局数 | 活跃局上限起点 | GPU greedy | S128N1 | `--summary-every` |
+| --- | ---: | ---: | --- | --- | ---: |
+| 1,000 | 2,000 | 2,000 | eager W14 | compiled W12 | 200 |
+| 2,000 | 4,000 | 4,000 | eager W14 | compiled W12 | 200 |
+| 4,000 | 8,000 | 4,000 | eager W14 | compiled W12 | 500 |
+| 10,000 | 20,000 | 4,000 | eager W14 | compiled W12 | 1,000 |
 
-GPU preset 均从 2,000 活跃局、B500、local microbatch 128、等批 1 ms、候选桶 `[32,48,64]` 起跑。GPU greedy 使用空的 `batch_buckets`，省略 `compile_mode`。CPU8 仍是纯 greedy 默认。4k、10k 的配置为起点。S1024N1 为每方总 1,024，沿用同一执行起点，吞吐按该预算另测。
+GPU preset 沿用 B500、local microbatch 128、等批 1 ms、候选桶 `[32,48,64]`。GPU greedy 使用空的 `batch_buckets`，省略 `compile_mode`。纯 greedy 通用预设为 CPU8。表中活跃局上限适用于独立整卡评测。两组 4,000 pair 实测支持从 2,000 升到 4,000 活跃局，分别为 Greedy **1.57×**、S128N1 扣除首次编译统计后约 **1.18×**。对更大面板，可在相同编译缓存状态下对照 4,000 与 8,000 活跃局。配置值为上限，实际取该值和剩余局数的较小值。S1024N1 为每方总 1,024，吞吐按该预算另测。[批次、等待和编译数据](../reports/256x4_vs_lambda_20261201_zh-CN.md#整卡活跃局上限对照)
 
-从预设复制完整 JSON 并设置 `pairs`、双方模型与种子，按表将汇总间隔传给 `scripts/run_recorded_evaluation.py`。默认单次运行整组。恢复使用原 JSON、输出路径和相邻 `.games`，加 `--resume`。若人为分片，开局种子区间应互斥，复用单面板的策略种子序列时，每片 `policy_seed_base` 加其首个 pair 下标的两倍。合并全部 pair 后重算区间。
+预设 JSON 的 `execution.total_active_games` 默认为 2,000。独立面板从预设复制完整 JSON，设置 `pairs`、双方模型与种子，按表显式填写活跃局上限，将汇总间隔传给 `scripts/run_recorded_evaluation.py`。默认单次运行整组。恢复使用原 JSON、输出路径和相邻 `.games`，加 `--resume`。若人为分片，开局种子区间应互斥，复用单面板的策略种子序列时，每片 `policy_seed_base` 加其首个 pair 下标的两倍。合并全部 pair 后重算区间。
 
 - [CPU8 greedy](../../configs/entity_attention_v1/evaluation_greedy_r43.json)
 - [GPU eager greedy](../../configs/entity_attention_v1/evaluation_greedy_cloud_eager_r43.json)
@@ -44,9 +47,9 @@ GPU preset 均从 2,000 活跃局、B500、local microbatch 128、等批 1 ms、
 
 ## 256×4 最新 100k 离线目标
 
-入口为 [`prepare_256x4_cloud_latest100k_20261130.py`](../../scripts/prepare_256x4_cloud_latest100k_20261130.py)、[`run_256x4_cloud_latest100k_20261130.py`](../../scripts/run_256x4_cloud_latest100k_20261130.py) 和 [`offline_256x4_cloud_latest100k_20261130.json`](../../configs/entity_attention_v1/offline_256x4_cloud_latest100k_20261130.json)，复用既有 [`model_relations_256x4.json`](../../configs/entity_attention_v1/model_relations_256x4.json)。云端独立发布目录为 `/home/u2023212739/splendor-releases/20261130-83a294a-large256`。训练配方为从零 AdamW、lr `1e-4`、batch 256、12 exposure、4 worker，value 目标为 `scalar_lambda=0.8`＋`archive_search`；FPU 只属于搜索，不进入训练目标。
+入口为 [`prepare_256x4_cloud_latest100k_20261130.py`](../../scripts/prepare_256x4_cloud_latest100k_20261130.py)、[`run_256x4_cloud_latest100k_20261130.py`](../../scripts/run_256x4_cloud_latest100k_20261130.py) 和 [`offline_256x4_cloud_latest100k_20261130.json`](../../configs/entity_attention_v1/offline_256x4_cloud_latest100k_20261130.json)，复用既有 [`model_relations_256x4.json`](../../configs/entity_attention_v1/model_relations_256x4.json)。准备阶段曾记录独立发布目录 `/home/u2023212739/splendor-releases/20261130-83a294a-large256`，2026-12-01 已在 `~/splendor-lambda-online` 核对运行产物。训练配方为从零 AdamW、lr `1e-4`、batch 256、12 次 value 曝光、4 worker，value 目标为归档搜索 `scalar_lambda=0.8`。
 
-实际池已冻结。源为 `/home/lc/下载/splendor/runs/lambda161924_fpu_p60k_iteration_20261124` 的 `round-002…011`，覆盖 0 基 `95–104`／绝对 `96–105`，共 100,000 局。`011` 已完成采集/索引但未提交优化。`007` 缺 summary，由已提交 state 及一致的 snapshot/index 验证。manifest SHA256 为 `3b9acf5013a069b5c806e5b147ed113fb1ebd56c4246b3999c9049bfdc6717fd`。训练缓存 **16,384 MiB**、验证缓存 **3,072 MiB**，总和 **19,456 MiB**，精确需求分别为 15,191／1,694 MiB。正式 `plan.json` 已 prepared：`steps_target=337990`，Train 89,941 局／7,210,439 positions，Validation 10,059 局／805,956 positions，20 个验证节点。当前无正式 checkpoint、无 λ targets，正式训练未启动。
+实际池已冻结。源为 `/home/lc/下载/splendor/runs/lambda161924_fpu_p60k_iteration_20261124` 的 `round-002…011`，覆盖 0 基 `95–104`／绝对 `96–105`，共 100,000 局。`011` 已完成采集/索引，轮末搜索未完成。`007` 缺 summary，由已提交 state 及一致的 snapshot/index 验证。manifest SHA256 为 `3b9acf5013a069b5c806e5b147ed113fb1ebd56c4246b3999c9049bfdc6717fd`。训练缓存 **16,384 MiB**、验证缓存 **3,072 MiB**，总和 **19,456 MiB**，精确需求分别为 15,191／1,694 MiB。正式 `plan.json` 的 `steps_target=337990`，Train 89,941 局／7,210,439 positions，Validation 10,059 局／805,956 positions，计划 20 个训练后验证节点。2026-12-01 在云端 `~/splendor-lambda-online` 已核实 λ 标签及 190,000 步 checkpoint。[现有完整留出选点与对战命令](../reports/256x4_vs_lambda_20261201_zh-CN.md)
 
 当前云端 0.1 卡环境可见 **2304 MiB GPU 显存／6 GiB 主机 RAM**，**6 GiB 低于 16,384 MiB 训练共享缓存**，只用于准备、复核和有限 smoke。有限验证已确认 20 个真实样本 λ、本机模型/FPU **27 项**、云端回归 **59 项**、云端 CUDA batch2 峰值 **23.4 MiB** 和云端 native CPU S8N1 smoke 通过。旧 104k manifest／R43 缺失只影响对应旧预设，不影响本 100k 池或计划。
 
@@ -73,7 +76,7 @@ conda run -n splendor env PYTHONPATH=src python scripts/run_256x4_cloud_latest10
 conda run -n splendor env PYTHONPATH=src python scripts/run_256x4_cloud_latest100k_20261130.py select
 ```
 
-`train` 中断后恢复时重跑完全相同的命令；`prepare` 遇到一致池会复用，`check` 只做复核。主要产物为 `runtime/entity_attention_256x4_cloud_latest100k_20261130/pool/pool_identity.json` 和 `runs/entity_attention_256x4_cloud_latest100k_20261130/plan.json`，选点生成 `selection.json`。默认 `runs/.../checkpoints/` 不会因 `status` 或 `prepare` 出现；当前没有训练 checkpoint，也不存在 `final.pt`。
+`train` 中断后恢复时重跑完全相同的命令，`prepare` 遇到一致池会复用，`check` 只做复核。主要产物为 `runtime/entity_attention_256x4_cloud_latest100k_20261130/pool/pool_identity.json` 和 `runs/entity_attention_256x4_cloud_latest100k_20261130/plan.json`。完整预算结束后，`train` 发布 `final.pt`，`select` 写出 `selection.json`。
 
 搜索评测使用 [`evaluation_256x4_cloud_latest100k_fpu.json`](../../configs/entity_attention_v1/evaluation_256x4_cloud_latest100k_fpu.json)：双方 `fpu_reduction=0.3`、`c_puct=1.0`，1,000 pair，S128N1（每方总 128），目标 checkpoint 默认指向 `runs/entity_attention_256x4_cloud_latest100k_20261130/checkpoints/final.pt`，对手为原 R37。
 

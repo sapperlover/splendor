@@ -218,6 +218,31 @@ def test_collection_archive_replay_and_training(tmp_path, checkpoint, backend, i
     assert metrics["policy_loss"] == 0 and math.isfinite(metrics["value_loss"])
 
 
+def test_reuse_committed_games_then_collect_only_missing(tmp_path, checkpoint):
+    from splendor.selfplay_data import game_path
+    from splendor.selfplay_fast import FastSelfPlayConfig, generate, reuse_committed_collection
+
+    config = FastSelfPlayConfig.from_dict({
+        "protocol": "mcts-selfplay-v2", "run_id": "original-first-round", "round_index": 0,
+        "checkpoint": str(checkpoint), "num_games": 2, "seed": 2000,
+        "search_config": {"simulations": 4, "determinizations": 1},
+        "execution": {"backend": "batched_cpu", "active_games_per_worker": 1, "max_batch_size": 4},
+    })
+    source, destination = tmp_path / "source", tmp_path / "destination"
+    assert generate(config, source)["completed_games"] == 2
+    original = game_path(source, 0).read_bytes()
+    game_path(source, 1).unlink()
+    assert reuse_committed_collection(config, source) == 1
+    with pytest.raises(ValueError, match="source collection does not match"):
+        reuse_committed_collection(replace(config, seed=2010), source, destination)
+    assert not destination.exists()
+    assert reuse_committed_collection(config, source, destination) == 1
+    assert generate(config, destination, resume=True)["completed_games"] == 2
+    assert game_path(destination, 0).read_bytes() == original
+    assert game_path(source, 0).read_bytes() == original
+    assert not game_path(source, 1).exists()
+
+
 def test_old_config_serialization_and_loop_budget_forwarding(checkpoint):
     from splendor.alphazero_loop import SelfPlaySection
     from splendor.selfplay_fast import FastSelfPlayConfig

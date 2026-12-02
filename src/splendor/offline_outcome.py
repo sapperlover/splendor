@@ -35,6 +35,7 @@ from .offline_objectives import digest
 from .rng import DeterministicRng
 from .selfplay_data import STATE_FIELDS, collate_selfplay_samples
 from .training_prefetch import SharedReadonlyPrefetch, _OrderedWorkerPool
+from .training_timing import TrainingTimingWindow
 from .value_outcome import (OutcomeLearner, archived_search_lambda_targets, scalar_lambda_targets,
                             terminal_one_hot, vector_lambda_targets)
 
@@ -420,18 +421,30 @@ def _complete_training(output, plan, checkpoint, wall_started, training_sessions
     return dict(status='complete',step=step)
 
 
-def run(config, output, *, prepare_only=False, generate_targets_only=False, max_steps_this_session=None):
+def run(config, output, *, prepare_only=False, generate_targets_only=False, max_steps_this_session=None,
+        profile_steps=0, profile_warmup_steps=20, stop_at_step=None):
+    if profile_steps < 0 or profile_warmup_steps < 0:
+        raise ValueError('Training profile counts must be nonnegative')
+    if profile_steps and (prepare_only or generate_targets_only):
+        raise ValueError('Stage timing requires training')
     output=Path(output);output.mkdir(parents=True,exist_ok=True)
     with (output/'.lock').open('a') as lock, ExitStack() as cleanup:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         index,pool,identity,_,plan=prepare_inputs(config,output)
         if prepare_only:return plan
+        step_limit = plan['steps_target'] if stop_at_step is None else stop_at_step
+        if type(step_limit) is not int or not 1 <= step_limit <= plan['steps_target']:
+            raise ValueError('Absolute training limit must be within the planned budget')
         if max_steps_this_session is not None and max_steps_this_session<=0:
             raise ValueError('max_steps_this_session must be positive')
         wall_started=time.perf_counter()
         archived = config.outcome_lambda_source == 'archive_search'
         checkpoints=output/'checkpoints'
         terminal_checkpoint=checkpoints/f'step-{plan["steps_target"]:09d}.pt'
+        saved = sorted(checkpoints.glob('step-*.pt'))
+        latest = saved[-1] if saved else checkpoints/'initial.pt'
+        if saved and latest.name > f'step-{step_limit:09d}.pt':
+            raise ValueError('Latest checkpoint exceeds the requested absolute training limit')
         ending=terminal_checkpoint.exists()
         teacher = (fixed_teacher(config, output) if config.outcome_objective.endswith('_lambda')
                    and not archived and (generate_targets_only or not ending) else None)
@@ -465,10 +478,16 @@ def run(config, output, *, prepare_only=False, generate_targets_only=False, max_
                 raise ValueError('Terminal checkpoint progress/configuration identity changed')
             return _complete_training(output,plan,terminal_checkpoint,wall_started,[],recovered=True)
         torch.set_num_threads(1)
-        archive_targets=archive_lambda_targets(config,output,index) if archived and not ending else None
-        drawer=make_batch_drawer(index,pool,config.learner.batch_size) if not ending else None
+        needs_updates = not ending and latest.name != f'step-{step_limit:09d}.pt'
+        if needs_updates and config.compile_training and config.learner.device == 'cuda':
+            os.environ.setdefault('TORCHINDUCTOR_COMPILE_THREADS', '4')
+            os.environ.setdefault('TORCHINDUCTOR_CACHE_DIR',
+                                  str(Path(__file__).resolve().parents[2] / 'runtime/torchinductor_cache'))
+        archive_targets=archive_lambda_targets(config,output,index) if archived and needs_updates else None
+        drawer=make_batch_drawer(index,pool,config.learner.batch_size,
+            light=bool(config.training_workers) and config.policy_surprise_weighting is None) if needs_updates else None
         prefetch=None
-        if config.training_workers and not ending:
+        if config.training_workers and needs_updates:
             def warmup_progress(row):
                 write_json(output/'prefetch_progress.json',row|{'status':'warming'})
                 print(f'共享缓存 {row["games"]}/{row["total_games"]}局，{row["arena_bytes"]/2**30:.2f}GiB',flush=True)
@@ -487,9 +506,8 @@ def run(config, output, *, prepare_only=False, generate_targets_only=False, max_
                 arena_bytes=prefetch.used_bytes,payload_bytes=index.cache.bytes,
                 warmup_seconds=prefetch.warmup_seconds))
         validation_index=copy.copy(index);validation_index.cache=CompactGameCache(config.validation_cache_mib*1024**2)
-        targets = lambda_targets(config, output, teacher, index) if teacher is not None else None
+        targets = lambda_targets(config, output, teacher, index) if teacher is not None and needs_updates else None
         checkpoints.mkdir(exist_ok=True)
-        saved=sorted(checkpoints.glob('step-*.pt'));latest=saved[-1] if saved else checkpoints/'initial.pt'
         if latest.exists():
             learner=OutcomeLearner.resume(latest,config.learner,replay_identity=identity,
                 round_index=0,round_steps_target=plan['steps_target'],
@@ -522,29 +540,43 @@ def run(config, output, *, prepare_only=False, generate_targets_only=False, max_
                 if read_json(destination)['checkpoint_sha256']!=sha256(path):
                     raise ValueError('Committed validation checkpoint changed')
 
+        if learner.round_train_step > step_limit:
+            raise ValueError('Latest checkpoint exceeds the requested absolute training limit')
         validate(learner,latest)
         if learner.round_train_step==plan['steps_target']:
             return _complete_training(output,plan,latest,wall_started,[],recovered=True)
+        if learner.round_train_step == step_limit:
+            return dict(status='incomplete', step=step_limit)
         writer=HybridReferenceWriter(output/'references',session,{'policy':identity,'value':identity},
             (config.learner.batch_size,config.learner.batch_size),('policy','value'))
         cleanup.callback(writer.close)
-        limit=plan['steps_target'] if max_steps_this_session is None else min(
-            plan['steps_target'],learner.round_train_step+max_steps_this_session)
+        limit=step_limit if max_steps_this_session is None else min(
+            step_limit,learner.round_train_step+max_steps_this_session)
+        profile_path = output / 'training_profiles' / f'{session}.json'
+        timing = (TrainingTimingWindow(learner.device, warmup_steps=profile_warmup_steps,
+                                       sample_steps=profile_steps, path=profile_path)
+                  if profile_steps else None)
         summaries=[run_training_round(learner,steps_target=plan['steps_target'],current_pool=pool,
                 history_pool=None,validation_samples=[],validation_games=len(index.split_games('validation')),
                 checkpoint_dir=checkpoints,metrics_path=output/'training_metrics.jsonl',
                 reference_writer=writer,checkpoint_callback=validate,
                 checkpoint_steps=sorted(eval_steps),max_steps_this_session=limit-learner.round_train_step,
                 batch_drawer=drawer,joint_separate_batches=True,batch_prefetch=prefetch,
+                training_timing=timing,
                 progress_callback=lambda r:print(f'训练 step={r["round_train_step"]} loss={r["total_loss"]:.6f}',flush=True)
                     if r['round_train_step']%100==0 else None)]
+        profile = {}
+        if timing is not None:
+            timing.publish()
+            profile['training_profile'] = str(profile_path.resolve())
+            summaries[0].update(profile)
         complete=learner.round_train_step==plan['steps_target']
         if complete:
-            return _complete_training(output,plan,terminal_checkpoint,wall_started,summaries,recovered=False)
+            return _complete_training(output,plan,terminal_checkpoint,wall_started,summaries,recovered=False) | profile
         write_json(output/'progress.json',dict(status='incomplete',
             step=learner.round_train_step,steps_target=plan['steps_target'],training_sessions=summaries,
             elapsed_seconds_this_session_including_cache_targets_validation=time.perf_counter()-wall_started))
-        return dict(status='incomplete',step=learner.round_train_step)
+        return dict(status='incomplete',step=learner.round_train_step) | profile
 
 
 def main():
@@ -556,13 +588,21 @@ def main():
     phases.add_argument('--select-only',action='store_true')
     phases.add_argument('--generate-targets-only',action='store_true')
     parser.add_argument('--max-steps-this-session',type=int)
-    args=parser.parse_args();config=OutcomeOfflineConfig.from_dict(read_json(args.config))
+    parser.add_argument('--profile-steps', type=int, default=0, help='number of training updates to time')
+    parser.add_argument('--profile-warmup-steps', type=int, default=20, help='updates to skip before timing')
+    args=parser.parse_args()
+    if args.profile_steps < 0 or args.profile_warmup_steps < 0:
+        parser.error('training profile counts must be nonnegative')
+    if args.profile_steps and (args.prepare_only or args.select_only or args.generate_targets_only):
+        parser.error('--profile-steps requires training')
+    config=OutcomeOfflineConfig.from_dict(read_json(args.config))
     if args.select_only:
         from .offline_scratch import select_checkpoint
         print(select_checkpoint(config,args.output,input_preparer=prepare_inputs))
     else:
         print(run(config,args.output,prepare_only=args.prepare_only,
-            generate_targets_only=args.generate_targets_only,max_steps_this_session=args.max_steps_this_session))
+            generate_targets_only=args.generate_targets_only,max_steps_this_session=args.max_steps_this_session,
+            profile_steps=args.profile_steps,profile_warmup_steps=args.profile_warmup_steps))
 
 
 if __name__=='__main__':main()

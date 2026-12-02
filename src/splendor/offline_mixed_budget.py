@@ -51,10 +51,20 @@ def prepare_sampling(config, output, prepared):
     return index, value, identity, fixed, plan
 
 
-def make_batch_drawer(index, value, batch_size):
+def make_batch_drawer(index, value, batch_size, *, light=False):
     policy = PolicyPool(index.split_games("train"), index.cache)
 
     def draw(rng):
+        if light:
+            policies = policy.sample_keys(rng, batch_size)
+            values = value.sample_keys(rng, batch_size)
+            return DrawnBatch(
+                tuple(key for key, _ref in policies),
+                tuple(ref for _key, ref in (*policies, *values)),
+                2 * batch_size, 0,
+                {"policy_high": batch_size, "value_all": batch_size},
+                tuple(key for key, _ref in values),
+            )
         policies = [policy.sample(rng) for _ in range(batch_size)]
         values = [value.sample(rng) for _ in range(batch_size)]
         return DrawnBatch(
@@ -73,7 +83,8 @@ def run(config, output, *, prepare_only=False, max_steps_this_session=None):
         max_steps_this_session=max_steps_this_session,
         input_preparer=prepare_inputs, learner_initializer=initialize_learner,
         validation_percent_step=config.validation_percent_step,
-        batch_drawer_factory=lambda index, value: make_batch_drawer(index, value, config.learner.batch_size))
+        batch_drawer_factory=lambda index, value: make_batch_drawer(index, value, config.learner.batch_size,
+            light=bool(config.training_workers) and config.policy_surprise_weighting is None))
 
 
 def select_checkpoint(config, output):

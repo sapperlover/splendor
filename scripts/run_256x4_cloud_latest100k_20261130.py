@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -145,7 +146,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--pool-dir", type=Path, default=DEFAULT_POOL_DIR)
     parser.add_argument("--max-steps-this-session", type=int)
+    parser.add_argument("--compile-training", action="store_true", help="enable torch.compile for training")
+    parser.add_argument("--profile-steps", type=int, default=0, help="number of training updates to time")
+    parser.add_argument("--profile-warmup-steps", type=int, default=20, help="updates to skip before timing")
     args = parser.parse_args(argv)
+    if args.compile_training and args.phase != "train":
+        parser.error("--compile-training applies only to train")
+    if args.profile_steps < 0 or args.profile_warmup_steps < 0:
+        parser.error("training profile counts must be nonnegative")
+    if args.profile_steps and args.phase != "train":
+        parser.error("--profile-steps applies only to train")
     if args.max_steps_this_session is not None:
         if args.phase != "train":
             parser.error("--max-steps-this-session applies only to train")
@@ -159,6 +169,8 @@ def main(argv: list[str] | None = None) -> int:
         return _status(output, pool_dir)
 
     config, binding = _config(config_path, pool_dir)
+    if args.compile_training:
+        config = replace(config, compile_training=True)
     _print({"phase": args.phase, "output": str(output), **binding})
     if args.phase == "prepare":
         plan = run(config, output, prepare_only=True)
@@ -166,7 +178,8 @@ def main(argv: list[str] | None = None) -> int:
     elif args.phase == "targets":
         _print(run(config, output, generate_targets_only=True))
     elif args.phase == "train":
-        _print(run(config, output, max_steps_this_session=args.max_steps_this_session))
+        _print(run(config, output, max_steps_this_session=args.max_steps_this_session,
+                   profile_steps=args.profile_steps, profile_warmup_steps=args.profile_warmup_steps))
         progress = read_json(output / "progress.json")
         _print({"status": progress["status"], "step": progress["step"], "steps_target": progress["steps_target"],
                 "next": "select" if progress["status"] == "complete" else "rerun train"})

@@ -19,6 +19,26 @@
 
 当前工作区训练在解码或预取 worker 异常退出时会报告阶段与 PID，并回收进程及共享映射。恢复沿用该实验的 checkpoint 和启动入口。已冻结的历史发布以各自源码为准。
 
+## 可选训练编译
+
+最新 100k 的原训练入口与同池比较入口支持 `--compile-training`，启用现有 CUDA `torch.compile` 联合前向路径。直接调用 `splendor.offline_outcome` 时可在 JSON 设 `compile_training=true`。恢复可切换该执行参数，继续使用原 checkpoint、AdamW 和抽样 RNG。默认 eager。编译默认用 4 个 Inductor 线程及 `runtime/torchinductor_cache`，可用环境变量覆盖。云端通过 `splendor` Conda 环境运行，应使用支持 C++20 的编译器。
+
+旧 60k 池短测仅提供热态提速信号，首次编译成本与同池留出等价性需分别对照。正式比较时应在相同阶段使用相同编译设置。
+
+## 离线训练分段计时
+
+最新 100k 启动器和 `python -m splendor.offline_outcome` 的训练入口支持 `--profile-steps`。默认关闭。开启后，先跳过本次启动或续训的 `--profile-warmup-steps` 步（默认 20），再记录指定数量的更新。下面的命令会实际续训至多 80 步并保存 checkpoint。
+
+```bash
+conda run --no-capture-output -n splendor env PYTHONPATH=src python \
+  scripts/run_256x4_cloud_latest100k_20261130.py train \
+  --max-steps-this-session 80 --profile-warmup-steps 30 --profile-steps 50
+```
+
+最后一个采样步完成后即写出 `<output>/training_profiles/<session>.json`，包含采样步号、各段中位数、均值以及逐步原始时长。如果会话在采满前正常结束，则写出已采到的部分。CPU 端将预取结果等待与下一批抽样提交分开，另记录合批、输入和标签打包与传输、前向、loss 与有限性检查、反向、梯度裁剪、标量回读和 AdamW。标量回读的主机时间可能包含等待前序 GPU 工作。CUDA 模式记录同一 stream 上阶段边界之间的间隔，其中可能含主机等待和发射间隙。这两列反映不同时间线，不能相加。
+
+采样窗口内的事件创建与提交会带来一些开销。每阶段记录 CUDA Event，汇总时只等最后一个采样事件，不逐段强制同步。正式测速可用同一 checkpoint 和同一抽样顺序做关闭计时的热态对照。计时参数不参与 checkpoint 或训练数据身份。
+
 ## 缓存和恢复
 
 4 worker路径先完整预热压缩训练数据和所需辅助标签，写入一个Linux memfd；worker只读映射同一份数组，不各建一份大缓存。所选容量必须容纳**整个压缩训练池、标签及64字节对齐开销**；不足时明确报错并回收进程。它是固定训练池，不是自动淘汰的LRU。验证使用独立验证缓存（通用默认2048MiB；本次4090D配置见下节），避免驱逐训练数据。
@@ -26,6 +46,8 @@
 缓存不是整个进程树的内存上限。容量选择应结合预热记录中的`arena_bytes`、batch与worker私有内存以及系统可用内存。RSS会重复计入共享映射，应结合PSS观察。本次104k双辅助和44k仅value组均设18GiB；双辅助共享区的保守上界约16.76GiB，44k组在此更保守上界内。此为原完整policy池实测加新增标签／对齐的容量核算，未重新预热两份完整池。
 
 主进程保持原抽样顺序，checkpoint仅提交已消费batch的采样RNG；中断时未消费的预取丢弃，恢复重算。`training_workers`是执行参数，不进入训练身份；现有目标训练器保留旧数据／checkpoint digest，旧`offline_train`也允许省略该字段的历史配置恢复。实际执行worker与缓存记录在会话source或运行记录中。
+
+共享回传为每个训练 worker 分配两个可复用的结果槽。训练器在获取下一批前消费当前批；诊断若要跨批保存结果，需在当前批内复制数组。关闭预取器后，仍由 NumPy 视图引用的映射随最后一个视图释放。可设置 `SPLENDOR_LEGACY_OUTPUT_JOB=1` 切回 Pipe 回传做对照，并用 `SPLENDOR_LEGACY_PREFETCH_JOB=1` 单独切换任务提交方式。
 
 ## 冻结发布与当前队列
 

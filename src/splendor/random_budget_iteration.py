@@ -32,13 +32,14 @@ from .pool_iteration import panel
 from .rng import DeterministicRng
 from .selfplay import derive_seed
 from .selfplay_data import VerifiedCollection, archive_stamp
-from .selfplay_fast import ExecutionConfig, FastSelfPlayConfig, generate
+from .selfplay_fast import ExecutionConfig, FastSelfPlayConfig, generate, reuse_committed_collection
 from .value_outcome import OutcomeLearner
 
 PROTOCOL = "random-budget-iteration-v1"
 COLLECTION_TUNING_FIELDS = ("max_batch_size", "batch_buckets", "pipeline_slots", "search_workers")
 ROUND_PLAN_FIELDS = ("updates_per_round", "validation_steps", "search_evaluation",
                      "search_evaluation_every_rounds")
+DEFAULT_ROUND_EVALUATION_PAIRS = 2000
 
 
 @dataclass(frozen=True)
@@ -69,11 +70,13 @@ class Config:
     greedy_evaluation: dict | None = None
     search_evaluation: dict | None = None
     evaluation_anchor: dict | None = None
-    search_evaluation_every_rounds: int = 3
+    search_evaluation_every_rounds: int = 1
     continuation_state: dict | None = None
     fixed_holdout: dict | None = None
     six_round_holdout: dict | None = None
     initial_history_eviction: bool = False
+    initial_history_is_online: bool = False
+    initial_collection_run_id: str | None = None
     continuation_auxiliary: dict | None = None
     encoder_grad_norm_every_steps: int = 0
     outcome_lambda: float | None = None
@@ -87,6 +90,11 @@ class Config:
         expected_round_game_counts(self.first_round, self.last_round, self.expected_games_per_round)
         if type(self.initial_history_eviction) is not bool:
             raise ValueError("initial_history_eviction must be boolean")
+        if type(self.initial_history_is_online) is not bool:
+            raise ValueError("initial_history_is_online must be boolean")
+        if self.initial_collection_run_id is not None and (
+                not isinstance(self.initial_collection_run_id, str) or not self.initial_collection_run_id):
+            raise ValueError("initial_collection_run_id must be a nonempty string")
         if self.continuation_auxiliary is not None:
             ContinuationAuxiliaryConfig(**self.continuation_auxiliary)
         if type(self.encoder_grad_norm_every_steps) is not int or self.encoder_grad_norm_every_steps < 0:
@@ -115,8 +123,9 @@ class Config:
         if self.validation_steps != tuple(sorted(set(self.validation_steps))) or self.validation_steps[0] != 0 or self.validation_steps[-1] != self.updates_per_round:
             raise ValueError("validation steps must include zero/final in increasing order")
         search = self.selfplay.search_config
-        if search.get("forced_playouts", 0) != 0 or search.get("policy_target_pruning", False):
-            raise ValueError("this experiment requires forced playouts and pruning disabled")
+        if self.outcome_lambda is None and (
+                search.get("forced_playouts", 0) != 0 or search.get("policy_target_pruning", False)):
+            raise ValueError("forced playouts and pruning require online lambda")
         if self.selfplay.budget_randomization is None:
             raise ValueError("budget randomization is required")
 
@@ -129,6 +138,10 @@ class Config:
         values["learner"] = LearnerConfig(**values["learner"])
         values["seeds"] = LoopSeeds(**values["seeds"])
         values["validation_steps"] = tuple(values.get("validation_steps", (0, 100, 250, 500, 1000)))
+        for field in ("greedy_evaluation", "search_evaluation"):
+            panel = values.get(field)
+            if panel is not None and "game_seeds" not in panel:
+                values[field] = {"pairs": DEFAULT_ROUND_EVALUATION_PAIRS, **panel}
         return cls(**values)
 
     def to_dict(self):
@@ -141,6 +154,10 @@ class Config:
             raw.pop("six_round_holdout")
         if not self.initial_history_eviction:
             raw.pop("initial_history_eviction")
+        if not self.initial_history_is_online:
+            raw.pop("initial_history_is_online")
+        if self.initial_collection_run_id is None:
+            raw.pop("initial_collection_run_id")
         if self.continuation_auxiliary is None:
             raw.pop("continuation_auxiliary")
         if not self.encoder_grad_norm_every_steps:
@@ -237,6 +254,8 @@ def check(config):
         first_evicted_history_games = min(original_count, overflow)
         first_pool_games = min(config.replay_max_games, len(games) + config.new_games_per_round)
         first_new_policy_fraction = 1 - max(0, original_count-overflow) / first_pool_games
+    if config.initial_history_is_online:
+        first_new_policy_fraction = 1.0
     return sorted(records, key=_key), {"initial_step": payload.total_train_step,
         "inherited_completed_rounds": inherited_rounds,
         "historical_games": len(records), "historical_train_games": sum(g["split"] == "train" for g in records),
@@ -318,6 +337,26 @@ class PolicyPool(PositionPool):
         game = self._games[int(np.searchsorted(self._ends, position, side="right"))]
         decision = int(self._indices[position])
         return self._cache.sample(game, decision), ReplayReference(game.round_index, game.run_id, game.game_id, decision)
+
+    def sample_keys(self, rng, count):
+        """Batched-searchsorted keys with the same RNG consumption as sample()."""
+        if not self._size:
+            raise ValueError("eligible policy pool is empty")
+        from .alphazero_replay import ReplayReference
+        from .selfplay_data import SampleKey
+        positions = np.fromiter((rng.randbelow(self._size) for _ in range(count)),
+                                dtype=np.int64, count=count)
+        games = np.searchsorted(self._ends, positions, side="right")
+        decisions = self._indices[positions]
+        result = []
+        for game_index, decision in zip(games, decisions):
+            game = self._games[int(game_index)]
+            decision = int(decision)
+            result.append((
+                SampleKey(game.round_index, game.game_id, decision),
+                ReplayReference(game.round_index, game.run_id, game.game_id, decision),
+            ))
+        return result
 
 
 def new_policy_quota(step, batch_size, new_games, total_games):
@@ -422,6 +461,16 @@ def _collection_config(raw, stage):
     return actual
 
 
+def collection_request(config, teacher, iteration):
+    round_index = config.last_round + iteration
+    run_id = config.initial_collection_run_id if iteration == 0 else None
+    return config.selfplay.to_dict() | {
+        "run_id": run_id or f"{config.run_id}-round-{iteration:03d}",
+        "round_index": round_index, "checkpoint": teacher["path"], "num_games": config.new_games_per_round,
+        "seed": config.seeds.collection_for(round_index), "split_seed": config.seeds.split_for(round_index),
+    }
+
+
 def _round_plan(config, output, state, from_round, *, publish):
     """Allow a declared training and search-panel change before that round's first checkpoint."""
     frozen = output / "config.json"
@@ -456,12 +505,17 @@ def _round_plan(config, output, state, from_round, *, publish):
 
 
 def run(config, output, *, rounds=None, max_steps_this_session=None, config_path=None,
-        round_plan_from=None, execution_overrides=None):
+        round_plan_from=None, execution_overrides=None, first_collection_source=None):
     original, preflight = check(config)
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     with (output / ".iteration.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        first_collection = output / "rounds/round-000/selfplay"
+        if first_collection_source is not None and not first_collection.exists():
+            requested = FastSelfPlayConfig.from_dict(collection_request(config, config.initial_checkpoint, 0))
+            imported = reuse_committed_collection(requested, Path(first_collection_source), first_collection)
+            _emit("first_collection_reused", games=imported, source=str(first_collection_source))
         return _run(config, output, original, preflight, rounds, max_steps_this_session, config_path,
                     round_plan_from, execution_overrides or {})
 
@@ -483,7 +537,9 @@ def _run(config, output, original, preflight, rounds, budget, config_path, round
                source_identity(Path.cwd(), output / "source" / session)
                | {"training_workers": config.training_workers,
                   "torchinductor_compile_threads": os.environ.get("TORCHINDUCTOR_COMPILE_THREADS")})
-    original_keys = {_key(g) for g in original}
+    # A fork seeded by an active online window inherits FIFO and uniform policy
+    # sampling over that window, just as after the parent retired its old seed pool.
+    original_keys = set() if config.initial_history_is_online else {_key(g) for g in original}
     eligibility_cache = {}
     auxiliary = (ContinuationAuxiliaryConfig(**config.continuation_auxiliary)
                  if config.continuation_auxiliary is not None else None)
@@ -536,9 +592,7 @@ def _run_rounds(
         teacher = state["latest_checkpoint"]
         if sha256(Path(teacher["path"])) != teacher["sha256"]:
             raise ValueError("collection teacher changed")
-        raw = config.selfplay.to_dict() | {"run_id": f"{config.run_id}-round-{r:03d}",
-            "round_index": data_round, "checkpoint": teacher["path"], "num_games": config.new_games_per_round,
-            "seed": config.seeds.collection_for(data_round), "split_seed": config.seeds.split_for(data_round)}
+        raw = collection_request(config, teacher, r)
         collection_config = _collection_config(raw, stage)
         _emit("collect_start", iteration=r+1, games=config.new_games_per_round,
               execution={name: getattr(collection_config.execution, name) for name in COLLECTION_TUNING_FIELDS})

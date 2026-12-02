@@ -10,7 +10,9 @@ import math
 import multiprocessing as mp
 import os
 import resource
+import shutil
 import subprocess
+import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, as_completed, wait
 from dataclasses import asdict, dataclass, field, replace
@@ -985,6 +987,31 @@ def _committed_paths(root: Path, num_games: int) -> dict[int, Path]:
             raise ValueError(f"unexpected committed game {path}")
         paths[game_id] = path
     return paths
+
+
+def reuse_committed_collection(config: FastSelfPlayConfig, source: Path, destination: Path | None = None) -> int:
+    """Seed another run with a snapshot of committed games from identical collection inputs."""
+    manifest_path = source / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest["semantic_fingerprint"] != build_manifest(config)["semantic_fingerprint"]:
+        raise ValueError(f"source collection does not match the first round: {source}")
+    paths = _committed_paths(source, config.num_games)
+    if destination is None:
+        return len(paths)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".reuse-selfplay-", dir=destination.parent) as temp:
+        staged = Path(temp)
+        shutil.copy2(manifest_path, staged / "manifest.json")
+        (staged / "games").mkdir()
+        for game_id, path in paths.items():
+            shutil.copy2(path, game_path(staged, game_id))
+            retry = _retry_log_path(source, game_id)
+            if retry.is_file():
+                target_retry = _retry_log_path(staged, game_id)
+                target_retry.parent.mkdir(exist_ok=True)
+                shutil.copy2(retry, target_retry)
+        staged.rename(destination)
+    return len(paths)
 
 
 def _check_committed_metadata(path, game_id, config, manifest, search_training, metadata, seed_attempt):

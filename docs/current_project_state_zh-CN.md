@@ -1,8 +1,10 @@
 # 当前项目状态
 
+2026-12-02，[256×4 两轮自迭代](guides/value_outcome_zh-CN.md#2564-两轮采集对照)的四组对照改用 λ 在线最后 30,000 局，回放上限也为 30,000 局。新版基线可接手原 60k 基线的首轮已归档对局。起点为 101,397 步，每轮 10,000 局、4,000 步。新建自迭代轮末默认 Greedy 和双方 FPU S128N1 各 2,000 pair，两个面板均为 A4000。
+
 2026-11-30，发布[云端 4090 D 执行预设](guides/cloud_4090d_zh-CN.md)。采集和搜索均为 W12／2,000 活跃局，分别等待 5／1 ms。在线轮末 greedy 用 CPU12，独立 greedy 默认 CPU8、可选 GPU eager W14。λ 在线启动器改用 `source_cloud_4090d_20261130`，解码默认 12 worker；训练侧已改为单块 pinned packed H2D、value 状态精简 collate 与共享编码，新增 60k 与 104k 离线重训预设。
 
-2026-11-30，256×4 最新 100k 离线目标收尾：云端池已冻结（100,000 局，0 基 95–104），正式 `plan.json` 已 prepared，`steps_target=337990`；正式训练未启动，无 training checkpoint 或 λ targets。云端发布目录为 `/home/u2023212739/splendor-releases/20261130-83a294a-large256`。实际缓存、split、回归和 6 GiB 主机限制见[云端命令与状态](guides/cloud_4090d_zh-CN.md#2564-最新-100k-离线目标)。
+2026-12-01，云端 `~/splendor-lambda-online` 中的 256×4 最新 100k 离线实验已保存 190,000／337,990 步。完整留出最佳 101,397 步对 λ 自迭代第 10 轮，Greedy 得 54.91%，双方 FPU S128N1 得 55.63%，各 4,000 pair。活跃局从 2,000 升到 4,000 后，Greedy 提速 1.57×，搜索扣除记录的首次编译后约 1.18×。已准备 135,196、168,995 步对 101,397 步的独立面板。[训练、吞吐与评测入口](reports/256x4_vs_lambda_20261201_zh-CN.md) · [独立评测配置](guides/cloud_4090d_zh-CN.md#独立评测)
 
 2026-11-27 的历史 λ 在线发布使用 `source_cloud_panel_resume_20261127`，`--check --loader-workers 8` 可核对解码进程数。已准备的 CPU greedy 面板在模板切换后仍按冻结配置补齐缺失 pair。[启动与恢复](guides/value_outcome_zh-CN.md#λ161924-与-fpu-的-60k-分支)
 
@@ -10,7 +12,7 @@
 
 2026-11-26，混合预算自迭代采集遇到回合上限时，自动记录失败轨迹并用可复现的新开局种子补同一局，达到自然终局后入池。[采集恢复与记录位置](guides/value_outcome_zh-CN.md#λ161924-与-fpu-的-60k-分支)
 
-新建日常和在线评测默认面向云端整卡，搜索 A 为 W12/A2000/B500/1 ms。日常评测与 λ 在线入口默认各用 4 个 Inductor 编译线程，共享 `runtime/torchinductor_cache`。本机手动配置见[评测指南](guides/evaluation_zh-CN.md#本机独立评测)。
+新建日常和在线评测默认面向云端整卡，日常搜索 A 为 W12/A2000/B500/1 ms，新在线轮末搜索用 A4000。日常评测与 λ 在线入口默认各用 4 个 Inductor 编译线程，共享 `runtime/torchinductor_cache`。本机手动配置见[评测指南](guides/evaluation_zh-CN.md#本机独立评测)。
 
 2026-11-26，λ161924＋FPU 在线入口接入候选桶对齐 shm 写入、C++ 整段 gather/dispatch、并行 NPZ 校验复用、4-worker 训练预取及跨轮 `memfd` 增量保留。当时采集为 W14/A2000、B桶 `[64,128,256,500]`，训练默认 4 worker + `retained_cache_bytes=16 GiB`，轮间零拷贝保留（或按较小限额压缩到紧凑 `memfd`），下一轮直接内存复用存活 Train 局并仅由 4 loader 增量解码新局，结束后终止预取池。解码或预取 worker 异常退出会释放资源并报错，轮间切到串行会在采集前关闭旧共享映射。自第四轮起每轮训练 4,000 步、学习率 `2e-5`，对原 R37 跑 greedy 1,000 pair 和双方 FPU S128N1（各总 128）1,000 pair。以上只完成本机实现和正确性验证，未启动正式性能或棋力评测。[命令与恢复](guides/value_outcome_zh-CN.md#λ161924-与-fpu-的-60k-分支)
 
