@@ -1,5 +1,7 @@
 # Splendor 双人 AI
 
+2026-12-08，新增[宝神和宝凰离线评测](docs/guides/kirameki_engine_evaluation_zh-CN.md)。现有固定配对入口可用站点引擎和终局斩杀在本地评测 checkpoint，支持 CPU 并行和恢复。
+
 2026-11-30，[云端 4090 D 执行配置](docs/guides/cloud_4090d_zh-CN.md)已同步到在线启动器和评测、离线重训预设。采集 W12，训练 4 worker、12 loader；训练侧使用单块 pinned packed H2D（未回退逐张量 `pin_memory()`），在线轮末 greedy 用 CPU12，独立 greedy 默认 CPU8、GPU eager 作为独立预设。
 
 2026-12-01，256×4 最新 100k 离线训练已保存 190,000／337,990 步。完整留出最佳 101,397 步对 λ 自迭代第 10 轮，Greedy 得 54.91%，双方 FPU S128N1 得 55.63%，各 4,000 pair。另已准备 135,196、168,995 步分别对该 best 的 2,000 pair 面板。[训练复盘与对战命令](docs/reports/256x4_vs_lambda_20261201_zh-CN.md)

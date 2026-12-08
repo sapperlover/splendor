@@ -233,8 +233,14 @@ def test_pool_replaces_only_truncated_seed_and_validates_resume(tmp_path):
     assert original["attempts"][0]["scene"]["game_seed"] == _game_seed(cfg, 0)
     assert original["attempts"][0]["next_game_seed"] == replacement["game_seed"]
     log.unlink()
-    with pytest.raises(ValueError, match="committed game identity mismatch"):
-        generate(cfg, root, resume=True)
+    # Losing the retry log makes the replacement seed unattributable.  The
+    # resume scan must quarantine that archive and re-collect the game rather
+    # than failing the whole run or silently keeping unverifiable metadata.
+    from splendor.selfplay_fast import _cleanup_and_scan_committed, _retry_attempts
+    attempts = _retry_attempts(root, cfg, manifest["semantic_fingerprint"])
+    complete, _, _ = _cleanup_and_scan_committed(root, cfg, manifest, attempts)
+    assert set(complete) == {1}
+    assert list((root / "games" / ".corrupt_quarantine").glob("game-000000.npz.*.corrupt"))
 
 
 def test_nonpool_resumes_a_seed_logged_before_retry_started(tmp_path, monkeypatch):

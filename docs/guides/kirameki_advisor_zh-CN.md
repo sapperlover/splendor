@@ -6,6 +6,8 @@
 
 ## 非排位自动对弈
 
+2026-12-08 修复简体中文界面的控件识别。自动对弈可识别「开始对局」「显示胜率条」以及终局后的「菜单」。旧进程需重启以加载修复。
+
 先在网站菜单取消 **Ranked game**，选择 **Gem Deity／宝神**；也可以接入已经开始的同等级非排位棋局。停止旧推荐器后，从仓库根目录执行：
 
 ```bash
@@ -256,3 +258,7 @@ conda run -n splendor env PYTHONPATH=src python -m pytest -q tests/test_root_q_s
 真实第9轮模型的CPU4进程S32N16短验证通过（每世界门槛2、共同候选3，总512），与默认S4096N16／门槛32／共同候选8的真实GPU命令均检查了完整世界数、每世界总访问数和共同候选最低访问数。后一验证使用用户刚才那盘第4手的已保存安全盘面，13.37秒；保留039的世界等权Q约0.015143，直接购买039约0.001115，仍选保留039，不作为棋力提升结论。原始请求、完整矩阵和结果保存于 `runtime/kirameki_root_q_20261030/`。
 
 本次相关回归77项通过、3项既有CUDA条件测试在普通沙箱跳过；真实GPU由上述完整预算命令单独验证。`verification.json` 保存命令、种子、源码／二进制SHA及预算／门槛复算，`pytest.xml` 保存回归结果。
+
+## 宝神／宝凰离线固定配对
+
+本页的网站辅助适配只负责读盘和推荐。若要把下载的宝神 `bga1000-v5`、宝凰 `phoenix-v1` 作为固定对手，与任意现有 checkpoint 做可恢复的大规模配对评测，使用 [`kirameki_engine_evaluation_zh-CN.md`](kirameki_engine_evaluation_zh-CN.md)。该入口直接复用下载 worker 的网站搜索、重确定化、CPW、ponder 内部观察队列和 `rootMateProbe`，并沿用现有 pair JSONL／summary／resume。注意它只实测本地 WASM CPU，且宝凰的离线固定模拟不等于网站墙钟 ponder。

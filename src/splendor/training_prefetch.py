@@ -30,6 +30,8 @@ from .selfplay_data import (SelfPlaySample, SelfPlayBatch, ValueBatch, STATE_FIE
 from .progress_auxiliary import game_progress_targets, progress_targets
 from .value_auxiliary import auxiliary_targets
 
+DEFAULT_SPEC_CACHE_MAX_ENTRIES = 131072
+
 _worker_arena = None
 _worker_job_arena = None
 _worker_output_arena = None
@@ -39,6 +41,7 @@ _worker_index = -1
 _worker_result_slot = 0
 _worker_auxiliary = None
 _worker_entries = None
+_worker_entries_max = DEFAULT_SPEC_CACHE_MAX_ENTRIES
 _worker_progress = False
 _worker_value_auxiliary = None
 
@@ -76,10 +79,11 @@ def _load_chunk(jobs):
 
 
 def _worker_init(arena_path, capacity, job_path, job_capacity, result_path, result_capacity,
-                 result_slot_bytes, auxiliary, progress, value_auxiliary, worker_index):
+                 result_slot_bytes, auxiliary, progress, value_auxiliary,
+                 spec_cache_max_entries, worker_index):
     global _worker_arena, _worker_job_arena, _worker_output_arena, _worker_output_slot_bytes
     global _worker_output_capacity, _worker_index, _worker_result_slot
-    global _worker_auxiliary, _worker_entries, _worker_progress, _worker_value_auxiliary
+    global _worker_auxiliary, _worker_entries, _worker_entries_max, _worker_progress, _worker_value_auxiliary
     descriptor = os.open(arena_path, os.O_RDONLY)
     try:
         _worker_arena = mmap.mmap(descriptor, capacity, access=mmap.ACCESS_READ)
@@ -104,6 +108,7 @@ def _worker_init(arena_path, capacity, job_path, job_capacity, result_path, resu
     _worker_auxiliary = auxiliary
     _worker_progress = progress
     _worker_value_auxiliary = value_auxiliary
+    _worker_entries_max = int(spec_cache_max_entries)
     _worker_entries = OrderedDict()
     # The worker owns only bounded descriptors/batches, never a replay LRU.
     gc.disable()
@@ -134,7 +139,7 @@ def _sample_entry(key, specification, decision_index):
             arrays[name] = value
         entry = arrays, metadata
         _worker_entries[key] = entry
-        if len(_worker_entries) > 1024:
+        if len(_worker_entries) > _worker_entries_max:
             _worker_entries.popitem(last=False)
     else:
         _worker_entries.move_to_end(key)
@@ -390,14 +395,18 @@ class SharedReadonlyPrefetch:
         reuse_cached: bool = False,
         retained_arena: RetainedArena | None = None,
         loader_workers: int | None = None,
+        spec_cache_max_entries: int = DEFAULT_SPEC_CACHE_MAX_ENTRIES,
     ):
         if workers <= 0:
             raise ValueError("shared prefetch requires positive workers")
         if loader_workers is not None and (type(loader_workers) is not int or loader_workers <= 0):
             raise ValueError("loader_workers must be a positive integer")
+        if type(spec_cache_max_entries) is not int or spec_cache_max_entries <= 0:
+            raise ValueError("spec_cache_max_entries must be a positive integer")
         if not reuse_cached and retained_arena is not None:
             raise ValueError("retained_arena requires reuse_cached=True")
         self.cache, self.drawer, self.workers = index.cache, drawer, workers
+        self.spec_cache_max_entries = spec_cache_max_entries
         self.loader_workers = workers if loader_workers is None else loader_workers
         self.auxiliary = self.cache.continuation_auxiliary
         self.progress_targets = self.cache.progress_targets
@@ -496,7 +505,8 @@ class SharedReadonlyPrefetch:
                 initializer=_worker_init,
                 initargs=(arena_path, self.cache.max_bytes, job_path, self.job_capacity,
                           result_path, self.result_capacity, self.result_slot_bytes,
-                          self.auxiliary, self.progress_targets, value_auxiliary))
+                          self.auxiliary, self.progress_targets, value_auxiliary,
+                          spec_cache_max_entries))
             self.sent_specifications = [OrderedDict() for _ in range(workers)]
             self.train_worker_pids = self.pool.pids
         except BaseException:
@@ -550,7 +560,7 @@ class SharedReadonlyPrefetch:
                 cache[key] = cached
                 self.spec_bytes_sent += len(cached)
                 self.specs_sent += 1
-                if len(cache) > 1024:
+                if len(cache) > self.spec_cache_max_entries:
                     cache.popitem(last=False)
                 specification = cached
             else:
@@ -578,7 +588,7 @@ class SharedReadonlyPrefetch:
                 cache[key] = cached
                 self.spec_bytes_sent += len(cached)
                 self.specs_sent += 1
-                if len(cache) > 1024:
+                if len(cache) > self.spec_cache_max_entries:
                     cache.popitem(last=False)
                 specification = cached
             else:

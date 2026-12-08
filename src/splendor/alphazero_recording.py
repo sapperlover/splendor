@@ -1,6 +1,7 @@
 """Opt-in, file-backed AZ experiment records. No model/sampling decisions."""
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
@@ -30,15 +31,98 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+_NETWORK_FS_TYPES = frozenset({"nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "ceph", "lustre", "glusterfs"})
+_LIBC_SYNCFS = None
+_LIBC_SYNCFS_LOADED = False
+
+
+def _load_libc_syncfs():
+    global _LIBC_SYNCFS, _LIBC_SYNCFS_LOADED
+    if not _LIBC_SYNCFS_LOADED:
+        _LIBC_SYNCFS_LOADED = True
+        if sys.platform.startswith("linux"):
+            try:
+                libc = ctypes.CDLL(None, use_errno=True)
+                func = libc.syncfs
+                func.argtypes = [ctypes.c_int]
+                func.restype = ctypes.c_int
+                _LIBC_SYNCFS = func
+            except (OSError, AttributeError):
+                _LIBC_SYNCFS = None
+    return _LIBC_SYNCFS
+
+
+def _filesystem_type(path: Path) -> str | None:
+    mounts = Path("/proc/self/mounts")
+    if not mounts.is_file():
+        return None
+    resolved = str(path.resolve())
+    best_len = -1
+    best_type: str | None = None
+    try:
+        for line in mounts.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            mount_point = parts[1].replace("\\040", " ")
+            if resolved == mount_point or (
+                mount_point == "/" or resolved.startswith(mount_point.rstrip("/") + "/")
+            ):
+                if len(mount_point) > best_len:
+                    best_len = len(mount_point)
+                    best_type = parts[2]
+    except OSError:
+        return None
+    return best_type
+
+
+def fsync_directory(path: Path) -> None:
+    """Fsync a directory descriptor so recent renames/creations are durable."""
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def sync_directory_tree(path: Path) -> None:
+    """Phase-boundary durability barrier for a directory of async-written files.
+
+    Always fsyncs the directory itself.  On local Linux filesystems, also calls
+    ``syncfs(dir_fd)`` so recently written file data in that mount is flushed
+    to disk once at the phase boundary.  Network filesystems (e.g. NFS, which
+    already flush file data on ``close()`` via close-to-open) skip ``syncfs``.
+    """
+    if not path.is_dir():
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+        fstype = _filesystem_type(path)
+        if fstype not in _NETWORK_FS_TYPES:
+            syncfs = _load_libc_syncfs()
+            if syncfs is not None:
+                rc = syncfs(descriptor)
+                if rc != 0:
+                    err = ctypes.get_errno()
+                    raise OSError(err, os.strerror(err), str(path))
+    finally:
+        os.close(descriptor)
+
+
 def write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    temporary.replace(path)
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+        fsync_directory(path.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def append_json(path: Path, value: Any) -> None:

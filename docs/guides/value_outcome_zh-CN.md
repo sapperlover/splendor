@@ -15,6 +15,8 @@
 
 四组共用 101,397 步的 256×4 checkpoint 及其 AdamW／采样 RNG，起点也是两轮的固定评测对手。历史为 λ 在线最后三个完成采集的 `round-009…011`（0 基数据轮 102–104），共 30,000 局。回放容量 30,000 局，每轮淘汰最老的 10,000 局。每轮采集 10,000 局后更新 4,000 步，沿用 `lr=2e-5`、λ=0.8、policy/value 各 B256、4 个训练 worker、12 个解码 worker，以及近期的固定六轮留出。
 
+高预算组第二轮的 2,000 步和 4,000 步节点可用 `scripts/run_256x4_high_r2_2000_vs_4000_8000pair_20261203.py` 直接对战。GPU greedy 和 FPU S128N1 各 8,000 pair，使用共同新开局种子，活跃局上限为 4,000。
+
 | 启动脚本 | 75% 低预算 | 25% 高预算 | FP/PTP |
 | --- | --- | --- | --- |
 | `run_256x4_online_baseline_20261202.py` | S128N1，总 128 | S256N4，总 1,024 | 关闭 |
@@ -34,6 +36,26 @@ conda run --no-capture-output -n splendor python scripts/run_256x4_online_high_s
 每轮先跑 GPU eager W14 零搜索 Greedy，再跑双方 `fpu_reduction=0.3`、`c_puct=1.0` 的 S128N1（每方总 128），每组 2,000 pair／4,000 局，两个面板均为 4,000 活跃局上限。四组和两轮共用开局种子 61700000–61701999。训练结果与评测放在本仓库的 `runs/entity_attention_256x4_online_*_p30k_20261202/`。单卡上的四组依次执行。
 
 新版基线首轮可从原 60k 基线 `runs/entity_attention_256x4_online_baseline_20261202/rounds/round-000/selfplay/` 接手采集。启动时核对首轮采集指纹，复制已提交的完整对局和对应重试记录到新目录，再补齐缺局。首轮保留原采集 ID，第二轮使用 30k 分支自己的 ID。训练从共同起点按 30k 回放池开始。原 60k 基线若仍在占用同一张卡，可停下该进程后再运行新版命令。
+
+### 256×4 在线 60k 长跑
+
+`scripts/run_256x4_online_p60k_forever_20261203.py` 从离线 101,397 步最佳 checkpoint 启动，继承小模型已完成采集的 R07–R12 共 6 万局。启动时冻结历史快照身份和路径清单，之后每轮 FIFO 换入 1 万局。采集继续使用 75% S128N1（总 128）和 25% S256N4（总 1,024），开启 FPU 0.3、关闭 FP/PTP。每轮更新 3,000 步，保留原固定留出及池内验证节点。
+
+采集启动配置为 B768，batch 桶 `[64,128,256,500,768]`。重启时该设置用于尚未冻结采集配置的轮次。已准备的轮次继续用各自冻结的批量，轮末棋力面板沿用原 B500 配置。
+
+第 6、12、18 等轮的 final 各和固定离线起点跑 10,000 pair GPU greedy 及 10,000 pair FPU S128N1，面板活跃局上限为 4,000。同一开局种子库用于纵向对比。常规轮次完成后直接采集下一轮。默认持续运行，同一命令和输出目录可恢复。可用 `--check` 检查冻结输入，或者用 `--rounds` 指定绝对完成轮数。
+
+### 后续 256×4 自迭代实验的 R42 分支起点
+
+后续这一系列实验使用 **R42 开始前**的状态。原长跑的 R42 是第一轮用 S1024N1（总 1,024）采集的轮次，因此取 R41 的 final（`round-040/checkpoints/final.pt`）、AdamW、采样 RNG 和 R36–R41 的 60,000 局快照。新分支首轮仍对应原 R42 的数据轮 146，高预算沿用切换前的 S256N4（总 1,024），低预算沿用 S128N1（总 128），采集 B768。
+
+λ=0.6 分支从上述边界开始独立续跑，已有归档按新 λ 生成标签。每轮采集 10,000 局、更新 3,000 步，沿用 R42 的固定留出起始面板、FPU 0.3 和关闭 FP/PTP 的设置。每完成 6 个分支新轮，对原离线标尺做 GPU greedy 和双方 FPU S128N1 各 10,000 pair，活跃局上限均为 4,000。
+
+```bash
+conda run --no-capture-output -n splendor python scripts/run_256x4_online_r42_lambda06_20261207.py
+```
+
+同命令从 `runs/entity_attention_256x4_online_r42_lambda06_20261207/` 恢复。`--rounds` 限制分支累计轮数，`--check` 只检查输入。
 
 ### λ161924 与 FPU 的 60k 分支
 
@@ -62,7 +84,11 @@ conda run --no-capture-output -n splendor env PYTHONPATH=src python scripts/run_
 
 解码和批次预取 worker 各使用独立进程连接。worker 异常退出时，主进程报告阶段和 PID，回收子进程与共享映射后退出。使用原命令从最近已提交的 checkpoint 恢复。持续运行时切到串行 LRU 或关闭保留，下一轮采集开始前释放旧共享 arena，串行训练按需重新加载。
 
-在线采集完整校验每个 NPZ，通过后把清单身份、文件身份与建索引所需字段交给回放索引。归档发生变化时中止交接。`collection_validated` 分别记录全量校验与建索引耗时，`training_cache_released` 记录预取 arena 或串行 LRU 的实际释放量。训练 worker 数属于执行参数，可在原 checkpoint 上调整；并行和串行路径必须产生相同的抽样 RNG、模型与优化器状态。
+在线采集完整校验每个 NPZ，通过后把清单身份、文件身份与建索引所需字段交给回放索引。归档发生变化时中止交接。`collection_validated` 记录采集汇总中的校验时间和建索引耗时，`training_cache_released` 记录预取 arena 或串行 LRU 的实际释放量。训练 worker 数属于执行参数，可在原 checkpoint 上调整；并行和串行路径必须产生相同的抽样 RNG、模型与优化器状态。
+
+重启沿用原命令和输出目录。采集阶段完成时，`collection_complete.json` 绑定采集 manifest、现有 `collection_index.json` 的 SHA，以及整批 NPZ 文件身份的摘要。训练恢复核对这些信息，匹配时复用索引。档案缺失或发生变化时回到采集恢复路径；旧轮次缺少采集完成记录时先按原路径检查一次。采集中途中断仍按采集入口原有规则扫描已归档局。
+
+训练完成后从末步 checkpoint 发布 `final.pt`，并用 `training_complete.json` 绑定训练步数、教师、final、回放快照和 λ 标签清单。恢复轮末评测时核对这些文件的身份后直接评测。旧轮次可核对已有 `final.pt` 后登记训练完成。若中断时训练汇总已经完成且末步 checkpoint 可用，则先补发 `final.pt`。整轮完成状态只在所需面板通过后写入 `state.json`。各评测面板的恢复规则见[评测指南](evaluation_zh-CN.md#执行器与在线生效边界)。
 
 原发布的 native CPU 工程验证从 λ161924 起步，采集两轮共 8 局并更新 4 步，确认首轮中断恢复、次轮教师身份、回放淘汰后的标签复用以及旧 V3 归档读取。
 

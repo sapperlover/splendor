@@ -27,7 +27,7 @@ import math
 import os
 import time
 import numpy as np
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -124,6 +124,22 @@ class NonFiniteTrainingError(RuntimeError):
     def __init__(self, message: str, *, details: Mapping[str, Any]) -> None:
         super().__init__(message)
         self.details = dict(details)
+
+
+@dataclass(slots=True)
+class DeferredTrainingRecord:
+    """GPU scalar tensors plus CPU-only metadata for one completed update."""
+
+    scalar_tensors: dict[str, Tensor]
+    finalize: Callable[
+        [dict[str, float], float, Mapping[str, Any], Mapping[str, Any] | None], dict[str, Any]
+    ]
+    references: tuple[ReplayReference, ...]
+    round_train_step: int
+    total_train_step: int
+    label_statistics: dict[str, float | int]
+    value_label_statistics: dict[str, float | int] | None
+    context: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -587,7 +603,8 @@ class AlphazeroLearner:
         continuation_labels: dict[str, np.ndarray] | None = None,
         record_encoder_grad_norms: bool = False,
         timing: TrainingStepTiming | None = None,
-    ) -> dict[str, Any]:
+        defer_scalar_readback: bool = False,
+    ) -> dict[str, Any] | DeferredTrainingRecord:
         """Joint update with optional separate value samples and one global clip.
 
         Both losses backpropagate through the encoder. With no ``value_batch``
@@ -723,11 +740,47 @@ class AlphazeroLearner:
             readback_tensors["_encoder_grad_norm_total"] = _gradient_l2_norm(
                 (parameter.grad for parameter in encoder_parameters), encoder_parameters[0]
             )
+        label_stats = label_statistics(batch)
+        value_label_stats = (None if value_batch is None else
+                             {key: value for key, value in label_statistics(value_batch).items()
+                              if key.startswith("value_")})
+        policy_batch_size = len(batch.value_targets)
+        value_batch_size = None if value_batch is None else len(value_batch.value_targets)
+        learning_rate = float(self.optimizer.param_groups[0]["lr"])
+        if defer_scalar_readback:
+            detached_tensors = {
+                name: torch.as_tensor(value).detach().reshape(())
+                for name, value in readback_tensors.items()
+            }
+            if timing is not None:
+                timing.mark("optimizer_step")
+            self.optimizer.step()
+            if timing is not None:
+                timing.mark("host_metrics")
+            self.round_train_step += 1
+            self.total_train_step += 1
+            round_train_step, total_train_step = self.round_train_step, self.total_train_step
+
+            def finalize(values: dict[str, float], grad_norm_value: float,
+                         labels: Mapping[str, Any],
+                         value_labels: Mapping[str, Any] | None) -> dict[str, Any]:
+                return self._train_step_record_from_scalars(
+                    values, grad_norm=grad_norm_value, names=names, labels=labels,
+                    value_labels=value_labels, auxiliary_metrics=auxiliary_metrics,
+                    continuation_auxiliary=continuation_auxiliary,
+                    progress_auxiliary=progress_auxiliary,
+                    value_auxiliary=value_auxiliary, learning_rate=learning_rate,
+                    round_train_step=round_train_step, total_train_step=total_train_step,
+                    policy_batch_size=policy_batch_size, value_batch_size=value_batch_size,
+                )
+
+            return DeferredTrainingRecord(
+                detached_tensors, finalize, tuple(references),
+                round_train_step, total_train_step, label_stats, value_label_stats,
+            )
         scalars = _cpu_scalar_sums(readback_tensors)
         finite_ok = bool(scalars.pop("_finite_forward"))
         grad_norm = float(scalars.pop("_grad_norm"))
-        if record_encoder_grad_norms:
-            auxiliary_metrics["encoder_grad_norm_total"] = float(scalars.pop("_encoder_grad_norm_total"))
         if not finite_ok:
             raise NonFiniteTrainingError(
                 f"nonfinite learner output at round {self.round_index} step {self.round_train_step}",
@@ -758,6 +811,29 @@ class AlphazeroLearner:
             timing.mark("host_metrics")
         self.round_train_step += 1
         self.total_train_step += 1
+        return self._train_step_record_from_scalars(
+            scalars, grad_norm=grad_norm, names=names, labels=label_stats,
+            value_labels=value_label_stats, auxiliary_metrics=auxiliary_metrics,
+            continuation_auxiliary=continuation_auxiliary,
+            progress_auxiliary=progress_auxiliary,
+            value_auxiliary=value_auxiliary, learning_rate=learning_rate,
+            round_train_step=self.round_train_step, total_train_step=self.total_train_step,
+            policy_batch_size=policy_batch_size, value_batch_size=value_batch_size,
+        )
+
+    def _train_step_record_from_scalars(
+        self, scalars: dict[str, float], *, grad_norm: float, names: Sequence[str],
+        labels: Mapping[str, Any], value_labels: Mapping[str, Any] | None,
+        auxiliary_metrics: Mapping[str, Any],
+        continuation_auxiliary: ContinuationAuxiliaryConfig | None,
+        progress_auxiliary: ProgressAuxiliaryConfig | None,
+        value_auxiliary: ValueAuxiliaryConfig | None, learning_rate: float,
+        round_train_step: int, total_train_step: int, policy_batch_size: int,
+        value_batch_size: int | None,
+    ) -> dict[str, Any]:
+        auxiliary_metrics = dict(auxiliary_metrics)
+        if "_encoder_grad_norm_total" in scalars:
+            auxiliary_metrics["encoder_grad_norm_total"] = float(scalars.pop("_encoder_grad_norm_total"))
         if continuation_auxiliary is not None:
             auxiliary_metrics.update(continuation_metrics(scalars, continuation_auxiliary))
         if progress_auxiliary is not None:
@@ -768,27 +844,80 @@ class AlphazeroLearner:
             if value_auxiliary.score_loss_weight > 0:
                 auxiliary_metrics.update(score_loss=scalars["score_loss"],
                     score_mse_points=scalars["score_loss"] * value_auxiliary.score_scale ** 2)
-        record = {name: scalars[name] for name in names} | label_statistics(batch) | {
+        record = {name: scalars[name] for name in names} | dict(labels) | {
             "event": "train_step",
             "round_index": self.round_index,
-            "round_train_step": self.round_train_step,
-            "total_train_step": self.total_train_step,
+            "round_train_step": round_train_step,
+            "total_train_step": total_train_step,
             "grad_norm": grad_norm,
             "grad_clipped": grad_norm > self.config.max_grad_norm,
-            "learning_rate": float(self.optimizer.param_groups[0]["lr"]),
-            "batch_size": int(tensors["value_targets"].shape[0]),
+            "learning_rate": learning_rate,
+            "batch_size": policy_batch_size if value_batch_size is None else policy_batch_size + value_batch_size,
         }
         record.update(auxiliary_metrics)
-        if value_batch is not None:
-            record.update({key: value for key, value in label_statistics(value_batch).items()
-                           if key.startswith("value_")})
+        if value_batch_size is not None:
+            record.update(value_labels)
             record.update(training_mode="joint_separate_batches",
-                          policy_batch_size=len(batch.value_targets),
-                          value_batch_size=len(value_batch.value_targets),
-                          batch_size=len(batch.value_targets) + len(value_batch.value_targets))
+                          policy_batch_size=policy_batch_size,
+                          value_batch_size=value_batch_size)
         ratios = metric_ratios(record)
         record.update({key: ratios[key] for key in ("target_entropy", "policy_kl", "value_zero_mse")})
         return record
+
+    def materialize_deferred_records(
+        self, records: Sequence[DeferredTrainingRecord],
+    ) -> list[dict[str, Any]]:
+        """Read a whole window's GPU scalars with one host transfer, then validate it."""
+        if not records:
+            return []
+        names = sorted({name for record in records for name in record.scalar_tensors})
+        segments: list[Tensor] = []
+        layout: dict[str, tuple[list[int], int, int]] = {}
+        for name in names:
+            present = [index for index, record in enumerate(records) if name in record.scalar_tensors]
+            if not present:
+                continue
+            segment = torch.stack([
+                records[index].scalar_tensors[name].to(dtype=torch.float64) for index in present
+            ])
+            layout[name] = (present, sum(existing.numel() for existing in segments), len(present))
+            segments.append(segment)
+        host = torch.cat(segments).cpu().tolist()
+        values_by_record: list[dict[str, float]] = [{} for _ in records]
+        for name, (present, offset, count) in layout.items():
+            for index, value in zip(present, host[offset:offset + count], strict=True):
+                values_by_record[index][name] = value
+        result = []
+        for record, values in zip(records, values_by_record, strict=True):
+            finite_forward = values.pop("_finite_forward")
+            grad_norm = values.pop("_grad_norm")
+            if finite_forward != 1.0:
+                raise NonFiniteTrainingError(
+                    f"nonfinite learner output at round {self.round_index} step {record.round_train_step}",
+                    details={
+                        "round_index": self.round_index,
+                        "round_train_step": record.round_train_step,
+                        "total_train_step": record.total_train_step,
+                        "policy_loss": values.get("policy_loss"),
+                        "value_loss": values.get("value_loss"),
+                        "references": [reference.to_dict() for reference in record.references],
+                    },
+                )
+            if not math.isfinite(grad_norm):
+                raise NonFiniteTrainingError(
+                    f"nonfinite gradient norm at round {self.round_index} step {record.round_train_step}",
+                    details={
+                        "round_index": self.round_index,
+                        "round_train_step": record.round_train_step,
+                        "total_train_step": record.total_train_step,
+                        "grad_norm": grad_norm,
+                        "references": [reference.to_dict() for reference in record.references],
+                    },
+                )
+            result.append(record.finalize(
+                values, grad_norm, record.label_statistics, record.value_label_statistics,
+            ))
+        return result
 
     def train_split_step(
         self, policy_batch: SelfPlayBatch, value_batch: ValueBatch | SelfPlayBatch, *,
@@ -928,6 +1057,22 @@ def _append_jsonl(path: Path, record: Mapping[str, Any]) -> None:
         handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
 
 
+def _write_metrics(handle, record: Mapping[str, Any]) -> None:
+    handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def _reference_writer_persists_records(reference_writer: Any) -> bool:
+    if reference_writer is None:
+        return False
+    persisted = getattr(reference_writer, "persist_records", None)
+    if persisted is not None:
+        return bool(persisted)
+    writers = getattr(reference_writer, "writers", None)
+    if writers is not None:
+        return any(_reference_writer_persists_records(writer) for writer in writers)
+    return True
+
+
 def _reconcile_metrics_file(metrics_path: Path, *, round_index: int, committed_step: int) -> None:
     """Drop metrics for work the interrupted session never checkpointed.
 
@@ -940,16 +1085,30 @@ def _reconcile_metrics_file(metrics_path: Path, *, round_index: int, committed_s
         return
     kept: list[str] = []
     dropped = False
-    for line in metrics_path.read_text(encoding="utf-8").splitlines():
+    lines = metrics_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    content_lines = [index for index, line in enumerate(lines) if line.strip()]
+    final_content_line = content_lines[-1] if content_lines else None
+    # A power loss can leave a complete final object without its newline. It
+    # must be rewritten before the resumed append or the next record would be
+    # concatenated onto the same line.
+    if lines and not lines[-1].endswith(("\n", "\r")):
+        dropped = True
+    for line_index, line in enumerate(lines):
         stripped = line.strip()
         if not stripped:
+            dropped = True
             continue
         try:
             record = json.loads(stripped)
-        except json.JSONDecodeError:
-            # A crash can tear the final append; only complete lines count.
+        except json.JSONDecodeError as error:
+            if line_index != final_content_line:
+                raise ValueError(
+                    f"corrupt training metrics JSON at line {line_index + 1}"
+                ) from error
+            # A crash can tear the final buffered append. Only that suffix is
+            # safe to discard; corruption before the tail must stay visible.
             dropped = True
-            continue
+            break
         if (
             isinstance(record, dict)
             and record.get("event") == "train_step"
@@ -997,6 +1156,8 @@ def run_training_round(
     batch_prefetch: Any = None,
     stop_condition: Callable[[], bool] | None = None,
     training_timing: TrainingTimingWindow | None = None,
+    metrics_sync_every_steps: int = 20,
+    defer_scalar_readback: bool | None = None,
 ) -> dict[str, Any]:
     """Drive one round of optimizer steps and checkpoint every N updates."""
 
@@ -1004,6 +1165,8 @@ def run_training_round(
         raise ValueError("steps_target cannot be negative")
     if type(encoder_grad_norm_every_steps) is not int or encoder_grad_norm_every_steps < 0:
         raise ValueError("encoder_grad_norm_every_steps must be a nonnegative integer")
+    if type(metrics_sync_every_steps) is not int or metrics_sync_every_steps <= 0:
+        raise ValueError("metrics_sync_every_steps must be a positive integer")
     if encoder_grad_norm_every_steps and continuation_auxiliary is None:
         raise ValueError("encoder task diagnostics require continuation supervision")
     if joint_separate_batches and split_grad_norms is not None:
@@ -1046,143 +1209,209 @@ def run_training_round(
     _reconcile_metrics_file(
         metrics_path, round_index=learner.round_index, committed_step=learner.round_train_step
     )
+    device = getattr(learner, "device", None)
+    use_deferred = ((getattr(device, "type", None) == "cuda")
+                    if defer_scalar_readback is None else bool(defer_scalar_readback))
+    persist_reference_records = _reference_writer_persists_records(reference_writer)
     started = time.perf_counter()
     history_length = 0 if history_pool is None else len(history_pool)
-    session_steps = session_positions = 0
+    session_steps = session_positions = executed_session_steps = 0
     loss_sum = 0.0
     first_loss = last_loss = None
     timings = {name: 0.0 for name in ("draw_load", "collate", "update_host", "checkpoint", "validation")}
+    pending_records: list[DeferredTrainingRecord] = []
+    last_emitted_record: dict[str, Any] | None = None
     if batch_prefetch is not None:
         batch_prefetch.start(learner.sampling_rng, session_target - learner.round_train_step)
-    while learner.round_train_step < session_target and not (stop_condition and stop_condition()):
-        cache_before = current_pool.cache_stats()
-        step_timing = (training_timing.start_step(learner.round_train_step + 1, session_steps)
-                       if training_timing is not None else None)
-        if step_timing is not None:
-            step_timing.mark("prefetch_wait" if batch_prefetch is not None else "draw_load", cuda=False)
-        tick = time.perf_counter()
-        if batch_prefetch is None:
-            drawn = (batch_drawer(learner.sampling_rng) if batch_drawer is not None else
-                     draw_training_batch(current_pool, history_pool, learner.sampling_rng, learner.config))
-        else:
-            ready = batch_prefetch.next() if step_timing is None else batch_prefetch.next(timing=step_timing)
-            drawn, committed_rng, batch, value_batch, prefetched_labels, worker_seconds, worker_pid = ready
-            learner.sampling_rng = DeterministicRng.restore(committed_rng)
-        draw_seconds = time.perf_counter() - tick
-        if step_timing is not None:
-            step_timing.mark("collate", cuda=False)
-        tick = time.perf_counter()
-        weighting_stats = None
-        if batch_prefetch is None:
-            batch = collate_training_samples(drawn.samples)
-            value_batch = (collate_value_samples(drawn.value_samples)
-                           if drawn.value_samples is not None else None)
-        if weighter is not None:
-            batch, weighting_stats = weighter.apply(batch, drawn.samples, drawn.references[:len(drawn.samples)])
-        collate_seconds = time.perf_counter() - tick
-        tick = time.perf_counter()
-        if joint_separate_batches:
-            if value_batch is None:
-                raise ValueError("joint separate batches require explicit value samples")
-            progress_kwargs = ({} if progress_auxiliary is None else {
-                "progress_auxiliary": progress_auxiliary,
-                "progress_labels": (progress_targets(drawn.value_samples) if batch_prefetch is None else prefetched_labels)})
-            if continuation_auxiliary is not None:
-                progress_kwargs.update(continuation_auxiliary=continuation_auxiliary,
-                    continuation_labels=(continuation_targets(drawn.value_samples, continuation_auxiliary)
-                                         if batch_prefetch is None else prefetched_labels))
-                step = learner.total_train_step + 1
-                if encoder_grad_norm_every_steps and (step == 1 or step % encoder_grad_norm_every_steps == 0):
-                    progress_kwargs["record_encoder_grad_norms"] = True
-            if step_timing is not None:
-                progress_kwargs["timing"] = step_timing
-            record = learner.train_step(batch, value_batch=value_batch, references=drawn.references, **progress_kwargs)
-        else:
-            if (value_batch is None) != (split_grad_norms is None):
-                raise ValueError("split batches and independent gradient limits must be supplied together")
-            auxiliary_kwargs = {}
-            if value_auxiliary is not None:
-                auxiliary_kwargs = {"value_auxiliary": value_auxiliary,
-                                    "auxiliary_labels": (auxiliary_targets(drawn.samples, value_auxiliary)
-                                                         if batch_prefetch is None else prefetched_labels)}
-            if step_timing is not None:
-                auxiliary_kwargs["timing"] = step_timing
-            record = (learner.train_step(batch, references=drawn.references, **auxiliary_kwargs) if value_batch is None else
-                      learner.train_split_step(batch, value_batch, references=drawn.references,
-                                               policy_max_grad_norm=split_grad_norms[0],
-                                               value_max_grad_norm=split_grad_norms[1]))
-        if step_timing is not None:
-            step_timing.mark("end", cuda=False)
-        update_seconds = time.perf_counter() - tick
-        if weighting_stats is not None:
-            record["policy_surprise_weighting"] = weighting_stats
-        record["seconds"] = {"draw_load": draw_seconds, "collate": collate_seconds, "update_host": update_seconds}
-        if batch_prefetch is not None:
-            record["prefetch"] = {"workers": batch_prefetch.workers, "worker_pid": worker_pid,
-                                  "worker_collate_seconds": worker_seconds}
-        for key, value in record["seconds"].items():
-            timings[key] += value
-        record["current_positions"] = drawn.current_positions
-        record["history_positions"] = drawn.history_positions
-        if drawn.source_positions is not None:
-            record["source_positions"] = dict(drawn.source_positions)
-        record["replay_cache"] = current_pool.cache_stats()
-        record["cache_delta"] = {key: record["replay_cache"][key] - cache_before[key]
-                                 for key in ("hits", "misses", "decode_count", "decoded_bytes", "load_seconds")}
+
+    def emit_record(record: Mapping[str, Any], references: Sequence[ReplayReference]) -> None:
+        nonlocal session_steps, session_positions, loss_sum, first_loss, last_loss, last_emitted_record
+        visible = dict(record)
         if reference_writer is not None:
-            record["reference_sha256"] = reference_writer.append(learner.round_train_step, drawn.references)
-        _append_jsonl(metrics_path, record)
-        if reference_writer is not None:
-            reference_writer.record_step(record)
-        if step_timing is not None:
-            training_timing.finish_step()
-        if (learner.round_train_step % learner.config.checkpoint_every_steps == 0
-                or learner.round_train_step == session_target or learner.round_train_step in checkpoint_steps):
-            tick = time.perf_counter()
-            if reference_writer is not None:
-                reference_writer.flush()
-            learner.save(checkpoint_dir / f"step-{learner.round_train_step:09d}.pt",
-                         metadata={"reference_ledger": str(reference_writer.path.resolve()),
-                                   "last_batch_sha256": record["reference_sha256"]} if reference_writer is not None else None)
-            timings["checkpoint"] += time.perf_counter() - tick
-            if checkpoint_callback is not None:
-                tick = time.perf_counter()
-                checkpoint_callback(learner, checkpoint_dir / f"step-{learner.round_train_step:09d}.pt")
-                timings["validation"] += time.perf_counter() - tick
+            visible["reference_sha256"] = reference_writer.append(
+                int(visible["round_train_step"]), references
+            )
+            if persist_reference_records:
+                reference_writer.record_step(visible)
+        _write_metrics(metrics_handle, visible)
         if progress_callback is not None:
-            progress_callback(record)
+            progress_callback(visible)
         session_steps += 1
-        session_positions += record["batch_size"]
-        loss_sum += record["total_loss"]
+        session_positions += visible["batch_size"]
+        loss_sum += visible["total_loss"]
         if first_loss is None:
-            first_loss = record["total_loss"]
-        last_loss = record["total_loss"]
-    tick = time.perf_counter()
-    validation = learner.evaluate_samples(validation_samples)
-    timings["validation"] += time.perf_counter() - tick
-    validation["games"] = validation_games
-    validation["event"] = "validation"
-    validation["round_index"] = learner.round_index
-    _append_jsonl(metrics_path, validation)
-    elapsed = time.perf_counter() - started
-    timings["remainder"] = elapsed - sum(timings.values())
-    return {
-        "round_index": learner.round_index,
-        "steps_target": steps_target,
-        # Cumulative round progress, so a resumed session never double-counts
-        # optimizer steps that were already committed by an earlier session.
-        "steps_completed": learner.round_train_step,
-        "steps_this_session": session_steps,
-        "history_pool_positions": history_length,
-        "checkpoint_every_steps": learner.config.checkpoint_every_steps,
-        "metrics_path": str(metrics_path.resolve()),
-        "mean_total_loss": loss_sum / session_steps if session_steps else None,
-        "first_total_loss": first_loss,
-        "last_total_loss": last_loss,
-        "validation": validation,
-        "replay_cache": current_pool.cache_stats(),
-        "training_seconds": elapsed,
-        "phase_seconds_this_session": timings,
-        "steps_per_second_this_session": session_steps / elapsed,
-        "positions_per_second_this_session": session_positions / elapsed,
-    }
+            first_loss = visible["total_loss"]
+        last_loss = visible["total_loss"]
+        last_emitted_record = visible
+
+    def flush_pending() -> None:
+        if not pending_records:
+            return
+        window = tuple(pending_records)
+        materialized = learner.materialize_deferred_records(window)
+        pending_records.clear()
+        for deferred, record in zip(window, materialized, strict=True):
+            record.update(deferred.context)
+            emit_record(record, deferred.references)
+
+    metrics_handle = metrics_path.open("a", encoding="utf-8", buffering=65536)
+    try:
+        while learner.round_train_step < session_target and not (stop_condition and stop_condition()):
+            cache_before = current_pool.cache_stats()
+            step_timing = (training_timing.start_step(
+                               learner.round_train_step + 1, executed_session_steps)
+                           if training_timing is not None else None)
+            if step_timing is not None:
+                step_timing.mark("prefetch_wait" if batch_prefetch is not None else "draw_load", cuda=False)
+            tick = time.perf_counter()
+            if batch_prefetch is None:
+                drawn = (batch_drawer(learner.sampling_rng) if batch_drawer is not None else
+                         draw_training_batch(current_pool, history_pool, learner.sampling_rng, learner.config))
+            else:
+                ready = batch_prefetch.next() if step_timing is None else batch_prefetch.next(timing=step_timing)
+                drawn, committed_rng, batch, value_batch, prefetched_labels, worker_seconds, worker_pid = ready
+                learner.sampling_rng = DeterministicRng.restore(committed_rng)
+            draw_seconds = time.perf_counter() - tick
+            if step_timing is not None:
+                step_timing.mark("collate", cuda=False)
+            tick = time.perf_counter()
+            weighting_stats = None
+            if batch_prefetch is None:
+                batch = collate_training_samples(drawn.samples)
+                value_batch = (collate_value_samples(drawn.value_samples)
+                               if drawn.value_samples is not None else None)
+            if weighter is not None:
+                batch, weighting_stats = weighter.apply(batch, drawn.samples, drawn.references[:len(drawn.samples)])
+            collate_seconds = time.perf_counter() - tick
+            tick = time.perf_counter()
+            uses_split_step = value_batch is not None and not joint_separate_batches
+            defer_this_step = use_deferred and step_timing is None and not uses_split_step
+            if not defer_this_step:
+                flush_pending()
+            if joint_separate_batches:
+                if value_batch is None:
+                    raise ValueError("joint separate batches require explicit value samples")
+                progress_kwargs = ({} if progress_auxiliary is None else {
+                    "progress_auxiliary": progress_auxiliary,
+                    "progress_labels": (progress_targets(drawn.value_samples) if batch_prefetch is None else prefetched_labels)})
+                if continuation_auxiliary is not None:
+                    progress_kwargs.update(continuation_auxiliary=continuation_auxiliary,
+                        continuation_labels=(continuation_targets(drawn.value_samples, continuation_auxiliary)
+                                             if batch_prefetch is None else prefetched_labels))
+                    step = learner.total_train_step + 1
+                    if encoder_grad_norm_every_steps and (step == 1 or step % encoder_grad_norm_every_steps == 0):
+                        progress_kwargs["record_encoder_grad_norms"] = True
+                if step_timing is not None:
+                    progress_kwargs["timing"] = step_timing
+                if defer_this_step:
+                    progress_kwargs["defer_scalar_readback"] = True
+                record = learner.train_step(batch, value_batch=value_batch, references=drawn.references, **progress_kwargs)
+            else:
+                if (value_batch is None) != (split_grad_norms is None):
+                    raise ValueError("split batches and independent gradient limits must be supplied together")
+                auxiliary_kwargs = {}
+                if value_auxiliary is not None:
+                    auxiliary_kwargs = {"value_auxiliary": value_auxiliary,
+                                        "auxiliary_labels": (auxiliary_targets(drawn.samples, value_auxiliary)
+                                                             if batch_prefetch is None else prefetched_labels)}
+                if step_timing is not None:
+                    auxiliary_kwargs["timing"] = step_timing
+                if defer_this_step:
+                    auxiliary_kwargs["defer_scalar_readback"] = True
+                record = (learner.train_step(batch, references=drawn.references, **auxiliary_kwargs) if value_batch is None else
+                          learner.train_split_step(batch, value_batch, references=drawn.references,
+                                                   policy_max_grad_norm=split_grad_norms[0],
+                                                   value_max_grad_norm=split_grad_norms[1]))
+            executed_session_steps += 1
+            if step_timing is not None:
+                step_timing.mark("end", cuda=False)
+            update_seconds = time.perf_counter() - tick
+            step_context: dict[str, Any] = {
+                "seconds": {"draw_load": draw_seconds, "collate": collate_seconds,
+                            "update_host": update_seconds},
+                "current_positions": drawn.current_positions,
+                "history_positions": drawn.history_positions,
+            }
+            if weighting_stats is not None:
+                step_context["policy_surprise_weighting"] = weighting_stats
+            if batch_prefetch is not None:
+                step_context["prefetch"] = {"workers": batch_prefetch.workers, "worker_pid": worker_pid,
+                                            "worker_collate_seconds": worker_seconds}
+            for key, value in step_context["seconds"].items():
+                timings[key] += value
+            if drawn.source_positions is not None:
+                step_context["source_positions"] = dict(drawn.source_positions)
+            step_context["replay_cache"] = current_pool.cache_stats()
+            step_context["cache_delta"] = {
+                key: step_context["replay_cache"][key] - cache_before[key]
+                for key in ("hits", "misses", "decode_count", "decoded_bytes", "load_seconds")
+            }
+            if isinstance(record, DeferredTrainingRecord):
+                record.context.update(step_context)
+                pending_records.append(record)
+                round_step = record.round_train_step
+            else:
+                record.update(step_context)
+                emit_record(record, drawn.references)
+                round_step = int(record.get("round_train_step", learner.round_train_step))
+            checkpoint_boundary = (
+                round_step % learner.config.checkpoint_every_steps == 0
+                or round_step == session_target
+                or round_step in checkpoint_steps
+            )
+            if (step_timing is not None or round_step == 1
+                    or round_step % metrics_sync_every_steps == 0 or checkpoint_boundary):
+                flush_pending()
+            if step_timing is not None:
+                training_timing.finish_step()
+            if checkpoint_boundary:
+                flush_pending()
+                metrics_handle.flush()
+                os.fsync(metrics_handle.fileno())
+                tick = time.perf_counter()
+                if reference_writer is not None:
+                    reference_writer.flush()
+                metadata = None
+                if reference_writer is not None and last_emitted_record is not None:
+                    metadata = {"reference_ledger": str(reference_writer.path.resolve()),
+                                "last_batch_sha256": last_emitted_record.get("reference_sha256")}
+                learner.save(checkpoint_dir / f"step-{round_step:09d}.pt", metadata=metadata)
+                timings["checkpoint"] += time.perf_counter() - tick
+                if checkpoint_callback is not None:
+                    tick = time.perf_counter()
+                    checkpoint_callback(learner, checkpoint_dir / f"step-{round_step:09d}.pt")
+                    timings["validation"] += time.perf_counter() - tick
+        flush_pending()
+        tick = time.perf_counter()
+        validation = learner.evaluate_samples(validation_samples)
+        timings["validation"] += time.perf_counter() - tick
+        validation["games"] = validation_games
+        validation["event"] = "validation"
+        validation["round_index"] = learner.round_index
+        _write_metrics(metrics_handle, validation)
+        elapsed = time.perf_counter() - started
+        timings["remainder"] = elapsed - sum(timings.values())
+        return {
+            "round_index": learner.round_index,
+            "steps_target": steps_target,
+            # Cumulative round progress, so a resumed session never double-counts
+            # optimizer steps that were already committed by an earlier session.
+            "steps_completed": learner.round_train_step,
+            "steps_this_session": session_steps,
+            "history_pool_positions": history_length,
+            "checkpoint_every_steps": learner.config.checkpoint_every_steps,
+            "metrics_path": str(metrics_path.resolve()),
+            "mean_total_loss": loss_sum / session_steps if session_steps else None,
+            "first_total_loss": first_loss,
+            "last_total_loss": last_loss,
+            "validation": validation,
+            "replay_cache": current_pool.cache_stats(),
+            "training_seconds": elapsed,
+            "phase_seconds_this_session": timings,
+            "steps_per_second_this_session": session_steps / elapsed,
+            "positions_per_second_this_session": session_positions / elapsed,
+        }
+    finally:
+        metrics_handle.flush()
+        os.fsync(metrics_handle.fileno())
+        metrics_handle.close()

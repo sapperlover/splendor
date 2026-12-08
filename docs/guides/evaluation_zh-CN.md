@@ -4,6 +4,12 @@
 
 云端整卡日常搜索采用配置 A，默认 12 个搜索 worker、2,000 活跃局上限、1 ms 合批等待。新建的独立整卡 GPU Greedy 和 S128N1 若为 2,000 pair 及以上，可从 4,000 活跃局起跑。日常纯 greedy 默认 CPU8，另提供 GPU eager W14 的零搜索预设。评测采用内存增量汇总，默认每 200 pair 写一次摘要，可由 `--summary-every` 调整。每局完成仍加 `flock` 并 `flush` 单行 JSONL。已冻结面板使用原配置。[4090 D 实测依据与大面板参数](cloud_4090d_zh-CN.md#独立评测) · [本机独立评测](#本机独立评测)
 
+2026-12-08 新增 [256×4 R36 搜索对 greedy](../../scripts/run_256x4_r36_s256n4_vs_greedy_4000pair_20261208.py)。双方使用 60k 长跑的 R36 final。搜索侧用 S256N4（每世界 256 次 × 4 世界，总 1,024），FPU 0.3、`c_puct=1.0`，关闭根噪声。Greedy 侧零搜索。配置 A4000，4,000 pair／8,000 局，开局种子 62200000–62203999。输出在 `runtime/256x4_r36_s256n4_vs_greedy_4000pair_20261208/`，同命令恢复。
+
+```bash
+conda run --no-capture-output -n splendor env PYTHONPATH=src python scripts/run_256x4_r36_s256n4_vs_greedy_4000pair_20261208.py
+```
+
 2026-11-25新增[λ第三轮实际使用final的三组模型对照](../../artifacts/lambda_online_r3_comparisons_20261125/README.md)：固定第三轮本段10000步final（累计191924），分别对原λ161924、第一轮实际使用final（累计171924）、第三轮3000步（累计184924）。每组2000pair，双方统一FPU0.3／c_puct1.0、S128N1（各总128）、配置A和共同新seed；独立完整pair恢复，正式评测未启动。
 
 2026-11-23已准备[λ161924的历史最强FPU配方／无FPU对原搜索L12](../../artifacts/lambda161924_vs_l12_fpu2000_20261123/README.md)，各2000pair、双方S128N1（总128）。FPU组λ用r0.3／c_puct1.0，无FPU组λ用None／1.5，L12始终None／1.5；共同新seed、配置A、独立完整pair恢复。正式评测未启动。
@@ -67,7 +73,7 @@ Git保留评测入口、冻结配置、模型／对手SHA、规则指纹、预�
 
 第一段继续使用`rounds/round-NNN/fixed_holdout/step-XXXXXXXXX.json/.npz`；后续各段独立保存于`fixed_holdout/blocks/iterations-007-012/`等目录，其`manifest.json`冻结前六轮来源与档案SHA，结果在该段目录的`rounds/round-NNN/fixed_holdout/`。运行级`fixed_holdout/schedule.json`冻结分段规则。各段指标只在同一面板内直接比较；换段后不可把绝对KL/MSE接成同一曲线。
 
-driver在节点回调内评估当前权重，保留model模式、TF32设置及训练RNG；逐轮检查与Train无交集。恢复按各节点所属段补齐，校验面板／checkpoint／评测器／逐局统计SHA，已完成结果复用。只保留当前段解码面板在CPU，当前batch进入GPU；这部分内存独立于16GiB训练回放缓存，后者仍非RSS上限。
+driver在节点回调内评估当前权重，保留model模式、TF32设置及训练RNG；逐轮检查与Train无交集。恢复按各节点所属段补齐，先校验已有结果的面板／checkpoint／评测器／逐局统计SHA，再对缺失结果加载模型并前向。只保留当前段解码面板在CPU，当前batch进入GPU；这部分内存独立于16GiB训练回放缓存，后者仍非RSS上限。
 
 启动脚本已改用`runtime/entity_attention_r31_10k_p60k_iteration_20261023/source_recording_checkpoint_20261023`，原`source/`及初版`source_fixed_holdout_20261023/`保持冻结。当前无训练进程，本次未续训；下次用原启动命令即按六轮分段执行。[交付与验证](../../artifacts/entity_attention_r31_10k_p60k_iteration_20261023/six_round_holdout_20261023/README.md)。
 
@@ -140,7 +146,7 @@ conda run --no-capture-output -n splendor env PYTHONPATH=src \
   --output runtime/daily_evaluation/R37_vs_R43_search_A/evaluation.json
 ```
 
-恢复使用同一配置和输出路径，追加`--resume`，并保留相邻的`.games/`日志。`run_recorded_evaluation.py`记录调用、代码身份及资源；正式报告仍需保存双方checkpoint SHA、原始结果、配置、实际命令与种子。可用`FixedEvaluationConfig.from_dict`只解析模板，不能把执行完整评测命令当成只读检查。
+恢复使用同一配置和输出路径，追加`--resume`，并保留相邻的`.games/`日志。本地 Linux 文件系统在发布最终汇总前统一同步逐局日志，包括已有完整 pair 的恢复路径。`run_recorded_evaluation.py`记录调用、代码身份及资源；正式报告仍需保存双方checkpoint SHA、原始结果、配置、实际命令与种子。可用`FixedEvaluationConfig.from_dict`只解析模板，不能把执行完整评测命令当成只读检查。
 
 ### 执行器与在线生效边界
 
@@ -151,6 +157,8 @@ conda run --no-capture-output -n splendor env PYTHONPATH=src \
 结果`execution_stats`记录聚合与逐模型推理行数、物理batch/平均batch、编译/图捕获、GPU峰值显存、worker供给、owner等待/整理/流水线重叠、逐局模拟数等。rule/sidecar时间是多worker累计时间，不能直接除以墙钟当成独占占比。双模型分流仍会拆分供给，也多占图缓存显存；仅短验证通过不能宣称达到采集吞吐。
 
 driver 在下一轮边界读取请求配置。新准备的轮末面板使用请求参数。已有 `search_config.json` 或 `greedy_config.json` 的面板继续按冻结的设备、进程数、后端和种子表恢复，核对双方模型、策略和共有开局种子后，只补未完整提交的 pair。已有 CPU greedy 面板可以在模板改为 GPU 后继续运行。
+
+混合预算自迭代的轮末面板在最终写盘且全部 pair 通过后，将汇总 SHA 和 pair 日志的文件身份登记到 `.games/completion.json`。后续只需续跑另一面板时，核对冻结配置、checkpoint、汇总和日志身份后可直接复用已完成汇总。日志缺失、变化或旧面板缺少完成记录时，走原有 pair 恢复路径。
 
 当前 λ 在线分支的 4,000 步和新搜索协议通过启动器声明从第 4 轮切换。启动器只在该轮首个训练 checkpoint 前接受这次变更，继续读取本轮原采集清单。前三轮诊断和评测继续绑定各轮的配置。具体命令见[λ 在线恢复](value_outcome_zh-CN.md#在线混合预算自迭代)。
 
@@ -255,3 +263,7 @@ conda run --no-capture-output -n splendor env PYTHONPATH=src \
 顶部及终局弹窗提供“悔棋”：撤回上一次你的操作及随后全部 AI 回应；买牌、支付、归还等子步骤逐步撤销。支持连续悔棋，恢复原牌堆／随机状态、合法候选和行动记录，当前搜索预算继续保留。`POST /api/games/<gameId>/undo` 需传当前 `revision`；回退仍递增 revision，过期点击不会重新生效。
 
 支付方案、归还宝石和贵族选择显示在页面顶部临时操作栏；只在相应阶段出现，完成后移除，不预留栏位。主行动继续直接操作市场卡牌、保留牌和宝石堆。
+
+## Kirameki 宝神／宝凰固定配对
+
+下载的网站原生引擎已接入本文的固定配对 runner，支持 checkpoint 对 `bga1000-v5`（宝神）和 `phoenix-v1`（宝凰）的成对 seed、座位交换、pair JSONL、summary、resume 和资产身份校验。当前实测后端仅本地 WASM CPU；宝凰的网站墙钟 ponder 不能逐位复现，离线使用显式 `disabled` 或固定可复现模拟预算，并必须标明非网站等价。配置、命令、终局斩杀证据和限制见 [`kirameki_engine_evaluation_zh-CN.md`](kirameki_engine_evaluation_zh-CN.md)。

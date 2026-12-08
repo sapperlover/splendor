@@ -7,6 +7,8 @@ from enum import Enum
 class TerminalReason(str, Enum):
     FINAL_ROUND = "final_round"
     CONSECUTIVE_FORCED_SKIPS = "consecutive_forced_skips"
+    STALEMATE = "stalemate"
+    REPETITION = "repetition"
 
 
 @dataclass(frozen=True, slots=True)

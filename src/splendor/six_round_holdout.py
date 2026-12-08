@@ -10,7 +10,6 @@ import torch
 from .alphazero_recording import read_json, sha256, write_json
 from .fixed_holdout import FixedHoldout, PROTOCOL, check_disjoint, read_manifest
 from .offline_train import _digest
-from .opponent_pool import load_frozen_actor_critic_checkpoint
 
 
 def check_settings(settings):
@@ -82,7 +81,6 @@ class HoldoutSchedule:
         return self.current
 
     def backfill(self, completed, steps):
-        devices = [self.device.index or 0] if self.device.type == "cuda" else []
         for row in completed:
             observer = self.for_iteration(row["iteration"])
             snapshot = Path(row["snapshot"]["path"])
@@ -92,10 +90,7 @@ class HoldoutSchedule:
             stage = self.output / "rounds" / f"round-{row['iteration']-1:03d}"
             for step in steps:
                 checkpoint = stage / "checkpoints" / ("initial.pt" if step == 0 else f"step-{step:09d}.pt")
-                with torch.random.fork_rng(devices=devices):
-                    model = load_frozen_actor_critic_checkpoint(checkpoint, device=self.device)
-                    observer.observe(model, checkpoint, row["iteration"], step)
-                del model
+                observer.backfill_step(checkpoint, row["iteration"], step)
 
     def backfill_completed(self, completed, steps, revision=None):
         if revision is not None:

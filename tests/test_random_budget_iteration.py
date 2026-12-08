@@ -2,6 +2,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 import json
+import os
 import weakref
 
 import numpy as np
@@ -231,8 +232,11 @@ def driver_case(tmp_path, monkeypatch, *, outcome_lambda=None):
         return {"completed_games":2,"missing_games":0}
     def build(runs, **kwargs):
         records = generated[str(runs[0].root)]
-        kwargs["state_path"].write_text(json.dumps({"games": records}))
-        return make_index({"games": records}, 1024**2)
+        index = make_index({"games": records}, 1024**2)
+        entries = [game.to_dict() | {key: record[key] for key in ("size", "mtime_ns")}
+                   for game, record in zip(index.games, records)]
+        kwargs["state_path"].write_text(json.dumps({"games": entries}))
+        return index
     monkeypatch.setattr(iteration,'generate',collect)
     monkeypatch.setattr(iteration,'build_replay_index',build)
     return cfg
@@ -294,12 +298,23 @@ def test_online_lambda_resumes_and_reuses_labels_from_each_collection(tmp_path, 
     labels = source_manifest.with_name("targets.npy")
     np.testing.assert_allclose(np.load(labels), [0.268, 0.46, 0.7, 1.0])
     expected_bytes = labels.read_bytes()
+    collection_index = stage / "collection_index.json"
+    snapshot = stage / "replay_snapshot.json"
+    frozen_mtimes = {p: p.stat().st_mtime_ns for p in (collection_index, snapshot)}
+    original_generate = iteration.generate
+
+    def generate_new_round(config, output, **kwargs):
+        assert output.parent != stage, "completed collection was scanned again"
+        return original_generate(config, output, **kwargs)
+
+    monkeypatch.setattr(iteration, "generate", generate_new_round)
     labels.write_bytes(expected_bytes[:-1] + bytes([expected_bytes[-1] ^ 1]))
     with pytest.raises(ValueError, match="Frozen λ targets changed"):
         iteration.run(cfg, interrupted, rounds=2)
     labels.write_bytes(expected_bytes)
 
     resumed = iteration.run(cfg, interrupted, rounds=2)
+    assert {p: p.stat().st_mtime_ns for p in frozen_mtimes} == frozen_mtimes
     next_teacher = resumed["completed_rounds"][0]["checkpoint"]["sha256"]
     assert generated == [(0, 0, "f" * 64), (1, 0, first_teacher), (2, 0, next_teacher)]
     second = json.loads((interrupted / "rounds/round-001/lambda_targets.json").read_text())
@@ -317,6 +332,81 @@ def test_online_lambda_resumes_and_reuses_labels_from_each_collection(tmp_path, 
     assert a.sampling_rng_state == b.sampling_rng_state
     assert all(torch.equal(a.model_state_dict[key], value) for key, value in b.model_state_dict.items())
     assert a.replay_identity["outcome_targets_digest"] == _digest(second)
+
+
+def test_collection_completion_rechecks_replaced_archive_with_same_mtime(tmp_path, monkeypatch):
+    cfg = driver_case(tmp_path, monkeypatch)
+    stage = tmp_path / "run/rounds/round-000"
+    records = iteration._collect_round(cfg, stage, cfg.initial_checkpoint, 0, cfg.last_round)
+    archive_path = Path(records[0]["path"])
+    stamp = archive_path.stat()
+    replacement = archive_path.with_suffix(".tmp")
+    replacement.write_bytes(archive_path.read_bytes())
+    os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    replacement.replace(archive_path)
+    assert archive_path.stat().st_mtime_ns == stamp.st_mtime_ns
+    expected_generate = iteration.generate
+    checked = []
+
+    def generate(config, output, **kwargs):
+        checked.append(kwargs["resume"])
+        return expected_generate(config, output, **kwargs)
+
+    monkeypatch.setattr(iteration, "generate", generate)
+    assert iteration._collect_round(cfg, stage, cfg.initial_checkpoint, 0, cfg.last_round) == records
+    assert checked == [True]
+
+
+def test_round_resumes_at_search_and_reuses_greedy_and_step_checkpoint(tmp_path, monkeypatch):
+    from splendor import pool_iteration
+
+    cfg = driver_case(tmp_path, monkeypatch, outcome_lambda=0.8)
+    template = {
+        "policy_a": {"kind": "greedy_checkpoint", "name": "candidate", "checkpoint": "generated"},
+        "policy_b": {"kind": "greedy_checkpoint", "name": "anchor", "checkpoint": cfg.initial_checkpoint["path"]},
+        "pairs": 1, "seed_start": 13, "device": "cpu", "workers": 1,
+    }
+    cfg = replace(cfg, evaluation_anchor=cfg.initial_checkpoint,
+                  greedy_evaluation=template, search_evaluation=template)
+    root = tmp_path / "run"
+    stage = root / "rounds/round-000"
+    evaluate = pool_iteration.run_fixed_evaluation
+
+    def stop_before_search(config, path, **kwargs):
+        if path.stem == "search":
+            raise KeyboardInterrupt
+        return evaluate(config, path, **kwargs)
+
+    monkeypatch.setattr(pool_iteration, "run_fixed_evaluation", stop_before_search)
+    with pytest.raises(KeyboardInterrupt):
+        iteration.run(cfg, root, rounds=1)
+    assert sha256(stage / "checkpoints/final.pt") == sha256(stage / "checkpoints/step-000000002.pt")
+    saved = {name: (stage / name).read_bytes() for name in ("greedy.json", "training.json")}
+    assert (stage / "greedy.json.games/completion.json").is_file()
+    monkeypatch.setattr(iteration, "_train_round", lambda *args: pytest.fail("training was rebuilt"))
+    calls = []
+
+    def resume_search(config, path, **kwargs):
+        assert path.stem == "search", "completed greedy was rebuilt"
+        calls.append(path.stem)
+        if len(calls) < 3:
+            raise KeyboardInterrupt
+        return evaluate(config, path, **kwargs)
+
+    monkeypatch.setattr(pool_iteration, "run_fixed_evaluation", resume_search)
+    with pytest.raises(KeyboardInterrupt):
+        iteration.run(cfg, root, rounds=1)
+    # A legacy pending round has final.pt but no training completion record.
+    (stage / "training_complete.json").unlink()
+    with pytest.raises(KeyboardInterrupt):
+        iteration.run(cfg, root, rounds=1)
+    # A stop before publishing final.pt can also use completed training artifacts.
+    (stage / "training_complete.json").unlink()
+    (stage / "checkpoints/final.pt").unlink()
+    state = iteration.run(cfg, root, rounds=1)
+    assert calls == ["search", "search", "search"]
+    assert all(state["completed_rounds"][0]["evaluations"][name]["passed"] for name in ("greedy", "search"))
+    assert {name: (stage / name).read_bytes() for name in saved} == saved
 
 
 def test_online_lambda_accepts_forced_pruning_with_mixed_budget(tmp_path, monkeypatch):
@@ -443,8 +533,8 @@ def test_four_worker_prefetch_retains_cache_across_rounds_full_and_compact(tmp_p
     monkeypatch.setattr(iteration, "CompactGameCache", TrackedCache)
     monkeypatch.setattr(
         iteration,
-        "panel",
-        lambda *args, **kwargs: (eval_cache_bytes.append(caches[-1].bytes), SimpleNamespace(summary={"passed": True}))[1],
+        "panel_summary",
+        lambda *args, **kwargs: (eval_cache_bytes.append(caches[-1].bytes), {"passed": True})[1],
     )
 
     serial = iteration.run(serial_cfg, tmp_path / "serial_2r", rounds=2)
@@ -498,14 +588,15 @@ def test_round_plan_changes_after_collection_and_keeps_old_diagnostics(tmp_path,
                                 "search_config": {"simulations": 8, "determinizations": 1}}
                           for side in ("policy_a", "policy_b")}}
     cfg = replace(cfg, updates_per_round=3, validation_steps=(0, 1, 3), fixed_holdout=holdout,
-                  evaluation_anchor=cfg.initial_checkpoint, greedy_evaluation=greedy, search_evaluation=search)
+                  evaluation_anchor=cfg.initial_checkpoint, greedy_evaluation=greedy,
+                  search_evaluation=search, search_evaluation_every_rounds=2)
     panels = []
 
     def panel(template, checkpoint, anchor, path, **kwargs):
         panels.append((path.parent.name, path.stem, template))
-        return SimpleNamespace(summary={"pairs": template["pairs"]})
+        return {"pairs": template["pairs"]}
 
-    monkeypatch.setattr(iteration, "panel", panel)
+    monkeypatch.setattr(iteration, "panel_summary", panel)
     root = tmp_path / "output"
     state = iteration.run(cfg, root, rounds=1)
     initial_config = (root / "config.json").read_bytes()
@@ -556,6 +647,31 @@ def test_round_plan_cannot_change_after_training_starts(tmp_path, monkeypatch):
     assert not (root / "round_plan.json").exists()
 
 
+def test_round_panels_wait_until_the_configured_sixth_round(tmp_path, monkeypatch):
+    cfg = driver_case(tmp_path, monkeypatch)
+    template = {
+        "policy_a": {"kind": "greedy_checkpoint", "name": "candidate", "checkpoint": "generated"},
+        "policy_b": {"kind": "greedy_checkpoint", "name": "anchor", "checkpoint": cfg.initial_checkpoint["path"]},
+        "pairs": 1, "seed_start": 13, "device": "cpu", "workers": 1,
+    }
+    assert "greedy_evaluation_every_rounds" not in cfg.to_dict()
+    cfg = replace(cfg, evaluation_anchor=cfg.initial_checkpoint,
+                  greedy_evaluation=template, search_evaluation=template,
+                  greedy_evaluation_every_rounds=6, search_evaluation_every_rounds=6)
+    assert iteration.Config.from_dict(cfg.to_dict()) == cfg
+    evaluated = []
+
+    def panel(*args, **kwargs):
+        output = args[3]
+        evaluated.append((output.parent.name, output.stem))
+        return {"passed": True}
+
+    monkeypatch.setattr(iteration, "panel_summary", panel)
+    state = iteration.run(cfg, tmp_path / "periodic", rounds=7)
+    assert len(state["completed_rounds"]) == 7
+    assert evaluated == [("round-005", "greedy"), ("round-005", "search")]
+
+
 def test_driver_releases_training_arrays_before_evaluation_and_next_collection(tmp_path, monkeypatch):
     cfg = driver_case(tmp_path, monkeypatch)
     caches, arrays, boundaries = [], [], []
@@ -586,7 +702,7 @@ def test_driver_releases_training_arrays_before_evaluation_and_next_collection(t
     def panel(*args, **kwargs):
         assert_released()
         boundaries.append("evaluation")
-        return SimpleNamespace(summary={"passed": True})
+        return {"passed": True}
 
     collect = iteration.generate
 
@@ -596,7 +712,7 @@ def test_driver_releases_training_arrays_before_evaluation_and_next_collection(t
             boundaries.append("collection")
         return collect(*args, **kwargs)
 
-    monkeypatch.setattr(iteration, "panel", panel)
+    monkeypatch.setattr(iteration, "panel_summary", panel)
     monkeypatch.setattr(iteration, "generate", generate)
     state = iteration.run(cfg, tmp_path / "released", rounds=2)
     assert boundaries == ["evaluation", "evaluation", "collection", "evaluation", "evaluation"]
@@ -608,9 +724,9 @@ def test_driver_releases_training_arrays_before_evaluation_and_next_collection(t
 
     def warm_panel(*args, **kwargs):
         warm_limits.append(caches[-1].bytes)
-        return SimpleNamespace(summary={"passed": True})
+        return {"passed": True}
 
-    monkeypatch.setattr(iteration, "panel", warm_panel)
+    monkeypatch.setattr(iteration, "panel_summary", warm_panel)
     warm = replace(cfg, retained_cache_bytes=cfg.cache_bytes // 2)
     reference = iteration.run(warm, tmp_path / "warm", rounds=2)
     assert len(warm_limits) == 4 and all(0 < size <= warm.retained_cache_bytes for size in warm_limits)
@@ -669,6 +785,12 @@ def test_driver_holdout_backfill_is_complete_idempotent_and_training_neutral(tmp
     for key, tensor in final.model_state_dict.items():
         torch.testing.assert_close(tensor, other.model_state_dict[key], rtol=0, atol=0)
     monkeypatch.setattr(FixedHoldout, "evaluate", lambda *args: pytest.fail("completed holdout rerun"))
+    monkeypatch.setattr("splendor.fixed_holdout.load_frozen_actor_critic_checkpoint",
+                        lambda *args, **kwargs: pytest.fail("completed holdout checkpoint was loaded"))
+    legacy = root / "rounds/round-000/fixed_holdout/step-000000000.json"
+    result = json.loads(legacy.read_text())
+    result["evaluator_sha256"] = "9f4bd280c354fd24a0d303a4039384e2f6ecb592ef51c08e5bd35c17262fa37b"
+    legacy.write_text(json.dumps(result))
     iteration.run(enabled, root, rounds=2)
     changed = json.loads(Path(settings["manifest"]["path"]).read_text())
     changed["description"] = "new panel"

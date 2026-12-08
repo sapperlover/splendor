@@ -27,8 +27,8 @@ from .native_policy import _default_catalog, _extension, _native_catalog
 from .opponent_pool import load_frozen_actor_critic_checkpoint
 from .search_inference import FrozenSearchInference, InferenceConfig
 from .selfplay_fast import (
-    FastSelfPlayConfig, _GameSession, _TurnLimitReached, _atomic_json, _cpu_seconds,
-    _replace_truncated_game,
+    FastSelfPlayConfig, _AsyncGameWriter, _GameSession, _TurnLimitReached, _atomic_json,
+    _cpu_seconds, _inference_stats, _replace_truncated_game,
 )
 from .replay import to_primitive
 
@@ -152,6 +152,7 @@ def _worker(config: FastSelfPlayConfig, root: Path, worker_id: int, quota: int,
     micro = execution.local_microbatch
     width_limit = execution.shared_candidate_width
     evaluator = _RemoteEvaluator()
+    writer = _AsyncGameWriter(root)
     active: dict[int, _GameSession] = {}
     completed: list[dict[str, Any]] = []
     outstanding: dict[int, tuple[int, Any, list[int], list[Any], list[Any]]] = {}
@@ -191,7 +192,10 @@ def _worker(config: FastSelfPlayConfig, root: Path, worker_id: int, quota: int,
         nonlocal peak_active, peak_pending, exhausted, current_game_id
         while len(active) < quota and not exhausted:
             try:
-                game_id = tasks.get(timeout=0.02)
+                if active:
+                    game_id = tasks.get_nowait()
+                else:
+                    game_id = tasks.get(timeout=0.02)
             except queue.Empty:
                 break
             if game_id is None:
@@ -214,11 +218,11 @@ def _worker(config: FastSelfPlayConfig, root: Path, worker_id: int, quota: int,
                     raise
                 active[game_id] = session = _replace_truncated_game(session, root, fingerprint)
             if session.finished:
-                summary = session.commit(root, fingerprint, checkpoint_sha)
+                summary = session.commit(root, fingerprint, checkpoint_sha, writer=writer)
                 completed.append(summary)
                 decision_latencies.extend(session.decision_latencies_ms)
                 del active[game_id]
-                ready.put(("complete", worker_id, game_id, summary), timeout=30)
+                ready.put(("complete", worker_id, game_id, writer.snapshot(summary)), timeout=30)
             current_game_id = None
         peak_pending = max(
             peak_pending,
@@ -359,6 +363,7 @@ def _worker(config: FastSelfPlayConfig, root: Path, worker_id: int, quota: int,
                 job.collect_if_done()
             del outstanding[slot_index]
             del current, roots, used_jobs, job
+        writer.close()
     except BaseException as error:
         try:
             _worker_failure(root, worker_id, error, active, outstanding, current_game_id)
@@ -367,6 +372,7 @@ def _worker(config: FastSelfPlayConfig, root: Path, worker_id: int, quota: int,
         ready.put(("error", worker_id, error, traceback.format_exc()))
         return
     finally:
+        writer.close(raise_errors=False)
         buffers.clear()
         outstanding.clear()
         for slot in attached:
@@ -599,7 +605,7 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
 
         def inference_stats():
             if model_evaluators is None:
-                return evaluator.stats.to_dict()
+                return _inference_stats(evaluator)
             from .search_inference import InferenceStats
             total = InferenceStats(config={"mode": "model-routed"})
             for item in evaluators.values():
@@ -660,14 +666,14 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
                     blocked[wid] = slots
             elif event[0] == "complete":
                 completed_count += 1
-                if completion_callback is not None:
-                    completion_callback(event[3])
                 if not all_assigned:
                     tasks.put(next(unassigned))
                     if completed_count + active_limit == len(missing):
                         all_assigned = True
                         for _ in range(worker_count):
                             tasks.put(None)
+                if completion_callback is not None:
+                    completion_callback(event[3])
                 if progress_callback is not None:
                     progress_callback(completed_before + completed_count, config.num_games)
             elif event[0] == "error":

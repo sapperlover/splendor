@@ -5,7 +5,9 @@ from pathlib import Path
 import pytest
 import torch
 
-from splendor.evaluation import FixedEvaluationConfig, SerializablePolicySpec, run_fixed_evaluation
+from splendor.evaluation import (
+    FixedEvaluationConfig, SerializablePolicySpec, read_completed_fixed_summary, run_fixed_evaluation,
+)
 from test_speed_optimization import _weights, _entry
 
 
@@ -69,6 +71,31 @@ def test_model_batches_do_not_coalesce_across_models():
     a['event'] = ('batch', (*a['event'][1][:-1], 'model-a'))
     b['event'] = ('batch', (*b['event'][1][:-1], 'model-b'))
     assert _batch_trigger(deque([a, b]), {0, 1}, {}, 4, 64, 0., 1.) is None
+
+
+def test_completed_panel_reads_no_pair_json_and_retries_damaged_pair(tmp_path, monkeypatch):
+    from splendor.evaluation import EvaluationGameStore
+
+    config = FixedEvaluationConfig(
+        SerializablePolicySpec.baseline("random"), SerializablePolicySpec.baseline("score"), (91, 92),
+    )
+    output = tmp_path / "panel.json"
+    first = run_fixed_evaluation(config, output, require_scored_pairs=True, record_completion=True)
+    assert first.summary["passed"]
+    with monkeypatch.context() as patch:
+        patch.setattr(EvaluationGameStore, "_read_pair_file",
+                      lambda *args: pytest.fail("completed pair JSON was reopened"))
+        assert read_completed_fixed_summary(config, output) == first.summary
+
+    kept = first.game_log_root / "pair-0000000.jsonl"
+    damaged = first.game_log_root / "pair-0000001.jsonl"
+    kept_stamp = kept.stat().st_mtime_ns
+    damaged.write_bytes(b"")
+    assert read_completed_fixed_summary(config, output) is None
+    resumed = run_fixed_evaluation(config, output, resume=True, require_scored_pairs=True,
+                                   record_completion=True)
+    assert resumed.summary["passed"] and read_completed_fixed_summary(config, output) == resumed.summary
+    assert kept.stat().st_mtime_ns == kept_stamp
 
 
 def test_pool_configuration_rejects_ignored_inference_and_non_native(tmp_path):

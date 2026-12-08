@@ -925,6 +925,13 @@ class FrozenSearchInference:
                                         float_stride=float_stride, mask_stride=mask_stride)
         return NativeArrayTransfer(self)
 
+    def stats_dict(self) -> dict[str, object]:
+        """Snapshot aggregate counters without touching dynamo on the search hot path."""
+
+        if self.compiled is not None:
+            self.stats.compile = self.compiled.stats.to_dict()
+        return self.stats.to_dict()
+
     def _record_native(self, rows: int, *, h2d: float, forward: float, d2h: float) -> None:
         self.stats.batches += 1
         self.stats.positions += rows
@@ -932,8 +939,6 @@ class FrozenSearchInference:
         self.stats.h2d_seconds += h2d
         self.stats.forward_seconds += forward
         self.stats.d2h_seconds += d2h
-        if self.compiled is not None:
-            self.stats.compile = self.compiled.stats.to_dict()
 
     def _tensor_batch_native(
         self, arrays: Mapping[str, np.ndarray], *, state_only: bool

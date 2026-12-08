@@ -7,6 +7,7 @@ import json
 import multiprocessing as mp
 import os
 import shutil
+import threading
 import time
 from concurrent.futures import ProcessPoolExecutor
 from collections.abc import Callable, Sequence
@@ -47,8 +48,18 @@ class SerializablePolicySpec:
     search_backend: str = "python"
     inference: dict[str, Any] | None = None
     chance_widening: dict[str, Any] | None = None
+    kirameki: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
+        if self.kind == "kirameki":
+            if self.checkpoint is not None or self.search_config is not None:
+                raise ValueError("kirameki policy cannot carry checkpoint or search configuration")
+            if not isinstance(self.kirameki, Mapping):
+                raise ValueError("kirameki policy requires a kirameki settings object")
+            from .kirameki_engine import settings_from_mapping
+
+            settings_from_mapping(self.kirameki)
+            return
         if self.search_backend not in ("python", "native", "native_chance"):
             raise ValueError("search_backend must be python, native or native_chance")
         if self.search_backend != "python" and self.kind != "mcts_checkpoint":
@@ -134,11 +145,22 @@ class SerializablePolicySpec:
 
         kind = str(value.get("kind", ""))
         backend = str(value.get("search_backend", "python"))
+        name = str(value.get("name", kind))
+        if kind == "kirameki":
+            kirameki = value.get("kirameki")
+            if not isinstance(kirameki, Mapping):
+                raise ValueError(f"kirameki policy {name!r} requires a kirameki settings object")
+            from .kirameki_engine import settings_from_mapping
+
+            return cls(
+                name=name,
+                kind="kirameki",
+                kirameki=settings_from_mapping(kirameki).to_dict(),
+            )
         if backend not in ("python", "native", "native_chance") or (backend != "python" and kind != "mcts_checkpoint"):
             raise ValueError("native search backend requires mcts_checkpoint")
         if value.get("chance_widening") is not None and backend != "native_chance":
             raise ValueError("chance_widening requires native_chance")
-        name = str(value.get("name", kind))
         if kind == "baseline":
             return cls.baseline(str(value.get("baseline_name", name)))
         checkpoint = value.get("checkpoint")
@@ -182,6 +204,8 @@ class SerializablePolicySpec:
             result["search_backend"] = self.search_backend
         if self.chance_widening is not None:
             result["chance_widening"] = dict(self.chance_widening)
+        if self.kirameki is not None:
+            result["kirameki"] = dict(self.kirameki)
         return result
 
 
@@ -306,6 +330,22 @@ class FixedEvaluationConfig:
             raise ValueError("max_completed_turns must be positive")
         if self.bootstrap_resamples < 0:
             raise ValueError("bootstrap_resamples cannot be negative")
+        kirameki_count = sum(
+            spec.kind == "kirameki"
+            for spec in (self.policy_a, self.policy_b)
+        )
+        if kirameki_count:
+            if kirameki_count != 1:
+                raise ValueError("exactly one Kirameki policy is supported per matchup")
+            if any(not 0 <= seed < 2**32 for seed in self.game_seeds):
+                raise ValueError("Kirameki game seeds must be unsigned 32-bit integers")
+            if self.execution is not None:
+                raise ValueError("Kirameki evaluation does not support batched GPU execution")
+            if self.device != "cpu":
+                raise ValueError(
+                    "Kirameki evaluation is verified only with CPU local inference; "
+                    "the website engine itself runs on the local WASM CPU backend"
+                )
         if self.execution is not None:
             pooled = self.execution.get("backend") == "native_cuda_pool"
             if pooled:
@@ -535,6 +575,7 @@ class ParallelPairResult:
     matches: tuple[MatchResult, MatchResult]
     policy_a_stats: dict[str, int | float]
     policy_b_stats: dict[str, int | float]
+    records: tuple[dict[str, Any], ...] | None = None
 
 
 class EvaluationGameStore:
@@ -629,15 +670,23 @@ class EvaluationGameStore:
         records: list[dict[str, Any]] = []
         if not path.is_file():
             return records
-        for raw_line in path.read_bytes().splitlines():
+        data = path.read_bytes()
+        if not data:
+            return records
+        for raw_line in data.splitlines():
             if not raw_line.strip():
                 continue
             try:
                 line = raw_line.decode("utf-8")
-                records.append(json.loads(line))
+                record = json.loads(line)
             except (UnicodeDecodeError, json.JSONDecodeError):
-                # A hard stop can leave only the final JSONL line partial.
-                break
+                # A hard stop can leave a partial line.  Never mix the prefix
+                # of a damaged pair into a resumed summary: report the whole
+                # file as unusable so the pair is replayed.
+                return []
+            if not isinstance(record, dict):
+                return []
+            records.append(record)
         return records
 
     def pair_games(
@@ -721,15 +770,97 @@ class EvaluationGameStore:
         self.invalidate(index, block)
 
 
-def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+def atomic_write_json(
+    path: Path, payload: Mapping[str, Any], *, fsync: bool = True
+) -> None:
+    from .alphazero_recording import fsync_directory
+
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, ensure_ascii=False, sort_keys=True, indent=2)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    temporary.replace(path)
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, sort_keys=True, indent=2)
+            handle.write("\n")
+            handle.flush()
+            if fsync:
+                os.fsync(handle.fileno())
+        temporary.replace(path)
+        if fsync:
+            fsync_directory(path.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _remove_stale_pair_temps(root: Path) -> None:
+    """Remove temp files left by an interrupted atomic pair/summary write."""
+
+    if not root.is_dir():
+        return
+    for pattern in ("*.tmp", ".*.tmp"):
+        for path in root.glob(pattern):
+            if path.is_file():
+                path.unlink()
+
+
+class _AsyncSummaryWriter:
+    """Single background writer with latest-snapshot coalescing.
+
+    ``submit`` only swaps a reference and notifies the thread, so the GPU owner
+    callback never serializes records or touches the filesystem.  If a write
+    is already in flight, intermediate snapshots collapse to the newest one.
+    """
+
+    def __init__(self, write_summary: Callable[[dict[int, list[dict[str, Any]]]], None]) -> None:
+        self._write_summary = write_summary
+        self._condition = threading.Condition()
+        self._pending: dict[int, list[dict[str, Any]]] | None = None
+        self._closed = False
+        self._error: BaseException | None = None
+        self._thread = threading.Thread(
+            target=self._run, name="evaluation-summary-writer", daemon=True
+        )
+        self._thread.start()
+
+    def submit(self, records: dict[int, list[dict[str, Any]]]) -> None:
+        with self._condition:
+            if self._error is not None:
+                raise self._error
+            if self._closed:
+                return
+            self._pending = records
+            self._condition.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                while self._pending is None and not self._closed:
+                    self._condition.wait()
+                if self._closed and self._pending is None:
+                    return
+                records = self._pending
+                self._pending = None
+            try:
+                self._write_summary(records)  # type: ignore[arg-type]
+            except BaseException as error:
+                with self._condition:
+                    self._error = error
+                    self._closed = True
+                    self._pending = None
+                    self._condition.notify_all()
+                return
+
+    def close(self, *, raise_errors: bool = True) -> None:
+        with self._condition:
+            if not self._closed:
+                self._closed = True
+                self._pending = None
+                self._condition.notify_all()
+        if self._thread is not threading.current_thread():
+            self._thread.join()
+        with self._condition:
+            error, self._error = self._error, None
+        if error is not None and raise_errors:
+            raise error
 
 
 _PARALLEL_MODEL_CACHE: dict[tuple[str, str], object] = {}
@@ -906,6 +1037,7 @@ def _run_parallel_pair(task: _ParallelPairTask) -> ParallelPairResult:
     matches: list[MatchResult] = []
     a_stats: dict[str, int | float] = {}
     b_stats: dict[str, int | float] = {}
+    records: list[dict[str, object]] = []
     for game_in_pair, first_player in enumerate((0, 1)):
         policy_a = _create_serializable_policy(
             task.policy_a, seed=policy_seeds[0], device=_PARALLEL_POLICY_DEVICE
@@ -938,13 +1070,14 @@ def _run_parallel_pair(task: _ParallelPairTask) -> ParallelPairResult:
         game_b_stats = _numeric_policy_stats(policy_b)
         _sum_numeric_stats(a_stats, game_a_stats)
         _sum_numeric_stats(b_stats, game_b_stats)
-        _append_game_log(
-            task, _game_log_record(match, game_a_stats, game_b_stats)
-        )
+        record = _game_log_record(match, game_a_stats, game_b_stats)
+        _append_game_log(task, record)
+        records.append(record)
     return ParallelPairResult(
         matches=(matches[0], matches[1]),
         policy_a_stats=a_stats,
         policy_b_stats=b_stats,
+        records=tuple(records),
     )
 
 
@@ -1156,17 +1289,30 @@ def save_evaluation(path: Path, result: EvaluationResult) -> None:
     temporary.replace(path)
 
 
-def _checkpoint_identity(spec: SerializablePolicySpec) -> dict[str, object] | None:
+def _checkpoint_sha256(checkpoint: Path | str) -> str:
+    """Hash the current checkpoint contents without a cross-run cache."""
+
+    path = Path(checkpoint).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _checkpoint_identity(
+    spec: SerializablePolicySpec,
+    checkpoint_digests: Mapping[str, str] | None = None,
+) -> dict[str, object] | None:
     if spec.checkpoint is None:
         return None
     checkpoint = Path(spec.checkpoint).resolve()
-    if not checkpoint.is_file():
-        raise FileNotFoundError(checkpoint)
-    digest = hashlib.sha256()
-    with checkpoint.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return {"path": str(checkpoint), "sha256": digest.hexdigest()}
+    digest = (checkpoint_digests or {}).get(str(checkpoint))
+    if digest is None:
+        digest = _checkpoint_sha256(checkpoint)
+    return {"path": str(checkpoint), "sha256": digest}
 
 
 def _scored_record(record: Mapping[str, Any]) -> bool:
@@ -1337,6 +1483,39 @@ def _evaluation_summary_from_records(
     }
 
 
+def _stored_record_is_valid(
+    record: object,
+    pair_id: int,
+    config: FixedEvaluationConfig,
+    expected_names: tuple[str, str],
+) -> bool:
+    if not isinstance(record, Mapping):
+        return False
+    game_index = record.get("game_in_pair")
+    if game_index not in (0, 1):
+        return False
+    expected_seeds = [
+        config.policy_seed_base + pair_id * 2,
+        config.policy_seed_base + pair_id * 2 + 1,
+    ]
+    return (
+        record.get("pair_id") == pair_id
+        and record.get("game_seed") == config.game_seeds[pair_id]
+        and record.get("first_player") == game_index
+        and record.get("policy_names") == list(expected_names)
+        and record.get("policy_seeds") == expected_seeds
+        and record.get("status") in {status.value for status in RunStatus}
+        and record.get("outcome_for_a")
+        in (None, *(outcome.value for outcome in MatchOutcome))
+        and isinstance(record.get("completed_turns"), list)
+        and len(record["completed_turns"]) == 2
+        and all(isinstance(turns, int) for turns in record["completed_turns"])
+        and isinstance(record.get("decision_count"), int)
+        and isinstance(record.get("policy_a_stats"), Mapping)
+        and isinstance(record.get("policy_b_stats"), Mapping)
+    )
+
+
 def _lock_evaluation_directory(root: Path) -> int:
     """Prevent two resumptions from scheduling the same missing pairs."""
 
@@ -1359,6 +1538,73 @@ def _unlock_evaluation_directory(descriptor: int) -> None:
     os.close(descriptor)
 
 
+def _fixed_evaluation_manifest(config: FixedEvaluationConfig) -> tuple[dict[str, Any], dict[str, str]]:
+    digests: dict[str, str] = {}
+    for spec in (config.policy_a, config.policy_b):
+        if spec.checkpoint is not None:
+            checkpoint = str(Path(spec.checkpoint).resolve())
+            if checkpoint not in digests:
+                digests[checkpoint] = _checkpoint_sha256(checkpoint)
+    kirameki_identity: dict[str, Any] = {}
+    for key, spec in (("policy_a", config.policy_a), ("policy_b", config.policy_b)):
+        if spec.kind != "kirameki":
+            continue
+        from .kirameki_engine import engine_identity, settings_from_mapping
+
+        kirameki_identity[key] = engine_identity(
+            settings_from_mapping(spec.kirameki or {})
+        )
+    manifest = {
+        "protocol": "fixed-paired-evaluation-v1",
+        "catalog_fingerprint": load_default_catalog().data_fingerprint,
+        "config": config.to_dict(),
+        "checkpoint_identity": {
+            "policy_a": _checkpoint_identity(config.policy_a, digests),
+            "policy_b": _checkpoint_identity(config.policy_b, digests),
+        },
+    }
+    if kirameki_identity:
+        manifest["kirameki_identity"] = kirameki_identity
+    return manifest, digests
+
+
+def _pair_log_digest(root: Path, pair_count: int) -> str:
+    digest = hashlib.sha256()
+    for pair_id in range(pair_count):
+        stamp = (root / f"pair-{pair_id:07d}.jsonl").stat()
+        digest.update(f"{pair_id}:{stamp.st_dev}:{stamp.st_ino}:{stamp.st_size}:"
+                      f"{stamp.st_mtime_ns}:{stamp.st_ctime_ns}\n".encode())
+    return digest.hexdigest()
+
+
+def read_completed_fixed_summary(config: FixedEvaluationConfig, output: Path) -> dict[str, Any] | None:
+    """Reuse a passed panel's summary after checking its frozen inputs and log stamps."""
+    root = Path(str(output) + ".games")
+    completion = root / "completion.json"
+    if not completion.is_file():
+        return None
+    descriptor = _lock_evaluation_directory(root)
+    try:
+        try:
+            record = json.loads(completion.read_text(encoding="utf-8"))
+            summary_bytes = output.read_bytes()
+            if (not isinstance(record, dict)
+                    or record.get("summary_sha256") != hashlib.sha256(summary_bytes).hexdigest()
+                    or record.get("pair_logs_digest") != _pair_log_digest(root, len(config.game_seeds))):
+                return None
+            store = EvaluationGameStore(root, flat=True)
+            store.load()
+        except (FileNotFoundError, ValueError):
+            # A damaged completion record or pair log set uses normal pair recovery.
+            return None
+        manifest, _ = _fixed_evaluation_manifest(config)
+        if store.header != manifest:
+            raise ValueError("existing evaluation was created with a different configuration")
+        return json.loads(summary_bytes)
+    finally:
+        _unlock_evaluation_directory(descriptor)
+
+
 def run_fixed_evaluation(
     config: FixedEvaluationConfig,
     output_path: Path,
@@ -1372,6 +1618,7 @@ def run_fixed_evaluation(
     summary_every: int = 200,
     progress_callback: Callable[[int, int], None] | None = None,
     pair_callback: Callable[[ParallelPairResult], None] | None = None,
+    record_completion: bool = False,
 ) -> FixedEvaluationRun:
     """Run, persist, summarize, and optionally resume one fixed matchup.
 
@@ -1400,17 +1647,11 @@ def run_fixed_evaluation(
 
             if not torch.cuda.is_available():
                 raise RuntimeError("CUDA was requested but is unavailable")
+        _remove_stale_pair_temps(root)
 
-        identities = {
-            "policy_a": _checkpoint_identity(config.policy_a),
-            "policy_b": _checkpoint_identity(config.policy_b),
-        }
-        manifest = {
-            "protocol": "fixed-paired-evaluation-v1",
-            "catalog_fingerprint": load_default_catalog().data_fingerprint,
-            "config": config.to_dict(),
-            "checkpoint_identity": identities,
-        }
+        manifest, checkpoint_digests = _fixed_evaluation_manifest(config)
+        identities = manifest["checkpoint_identity"]
+        kirameki_identities = manifest.get("kirameki_identity")
         store = EvaluationGameStore(root, manifest, flat=True)
         store.prepare(manifest, resume=resume, allow_legacy_resume=allow_legacy_resume)
         store.invalidate()
@@ -1419,26 +1660,22 @@ def run_fixed_evaluation(
         existing = store.games()
         expected_names = (config.policy_a.name, config.policy_b.name)
         for pair_id, game_records in existing.items():
-            if not 0 <= pair_id < len(config.game_seeds):
-                raise ValueError(f"stored pair id {pair_id} is outside this evaluation")
-            expected_policy_seeds = (
-                config.policy_seed_base + pair_id * 2,
-                config.policy_seed_base + pair_id * 2 + 1,
-            )
-            for record in game_records:
-                game_index = record.get("game_in_pair")
-                if game_index not in (0, 1):
-                    raise ValueError(f"stored pair {pair_id} has an invalid game slot")
-                if record.get("pair_id") != pair_id:
-                    raise ValueError(f"stored game does not match pair file {pair_id}")
-                if record.get("game_seed") != config.game_seeds[pair_id]:
-                    raise ValueError(f"stored pair {pair_id} has a different game seed")
-                if record.get("first_player") != game_index:
-                    raise ValueError(f"stored pair {pair_id} has an invalid seat swap")
-                if record.get("policy_names") != list(expected_names):
-                    raise ValueError(f"stored pair {pair_id} has different policy names")
-                if record.get("policy_seeds") != list(expected_policy_seeds):
-                    raise ValueError(f"stored pair {pair_id} has different policy seeds")
+            if (
+                not 0 <= pair_id < len(config.game_seeds)
+                or any(
+                    not _stored_record_is_valid(
+                        record, pair_id, config, expected_names
+                    )
+                    for record in game_records
+                )
+            ):
+                # A power cut can leave a zero-length, truncated, or otherwise
+                # unexpected pair file.  Never admit it into the summary or
+                # let it crash a resume; replay the pair from scratch instead.
+                store.discard_pair(0, 0, pair_id)
+        # discard_pair invalidated the cache only when damage was found, so a
+        # clean resume reuses the startup scan instead of re-reading the tree.
+        existing = store.games()
         complete = store.complete_pairs(require_scored=require_scored_pairs)
         retry_archive = None
         for pair_id in selected_ids:
@@ -1453,24 +1690,45 @@ def run_fixed_evaluation(
                     if output_path.exists():
                         shutil.copyfile(output_path, retry_archive / "summary.json")
                 store.discard_pair(0, 0, pair_id, archive_dir=retry_archive)
-        store.invalidate()
+        # discard_pair already invalidated the cache when a partial pair was
+        # removed; an untouched store keeps its cached startup scan.
         complete = store.complete_pairs(require_scored=require_scored_pairs)
         records_by_pair: dict[int, list[dict[str, Any]]] = {
             pair_id: list(game_records) for pair_id, game_records in complete.items()
         }
         missing_ids = tuple(pair_id for pair_id in selected_ids if pair_id not in complete)
         existing_count = len(complete)
-        previous_summary = (json.loads(output_path.read_text()) if resume and output_path.exists() else {})
+        previous_summary: dict[str, Any] = {}
+        if resume and output_path.exists():
+            try:
+                loaded_summary = json.loads(output_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, ValueError, UnicodeError):
+                loaded_summary = None
+            if isinstance(loaded_summary, dict):
+                previous_summary = loaded_summary
         started = time.perf_counter()
         pair_callbacks = 0
         execution_stats = {}
+        last_reported_progress: int | None = None
 
-        def save_summary(*, refresh_from_disk: bool = False) -> dict[str, Any]:
-            if refresh_from_disk:
-                store.invalidate()
-                records = store.games()
-            else:
-                records = records_by_pair
+        def report_progress(completed: int) -> None:
+            nonlocal last_reported_progress
+            if progress_callback is None:
+                return
+            completed = max(0, min(completed, len(selected_ids)))
+            if (
+                last_reported_progress is not None
+                and completed <= last_reported_progress
+            ):
+                return
+            last_reported_progress = completed
+            progress_callback(completed, len(selected_ids))
+
+        def build_summary(
+            records: Mapping[int, Sequence[dict[str, Any]]],
+            *,
+            include_execution_stats: bool = True,
+        ) -> dict[str, Any]:
             summary = _evaluation_summary_from_records(
                 config,
                 records,
@@ -1479,89 +1737,152 @@ def run_fixed_evaluation(
                 elapsed_seconds=time.perf_counter() - started,
             )
             summary["checkpoint_identity"] = identities
-            if execution_stats:
-                summary["execution_stats"] = execution_stats
-            atomic_write_json(output_path, summary)
+            if kirameki_identities is not None:
+                summary["kirameki_identity"] = kirameki_identities
+            if include_execution_stats and execution_stats:
+                summary["execution_stats"] = dict(execution_stats)
             return summary
 
-        summary = save_summary()
+        def write_intermediate_summary(
+            records: dict[int, list[dict[str, Any]]]
+        ) -> None:
+            # Execution statistics are only finalised after the run returns;
+            # keep the background thread away from that mutable dict.
+            atomic_write_json(
+                output_path,
+                build_summary(records, include_execution_stats=False),
+                fsync=False,
+            )
+
         if progress_callback is not None and (
-            existing_count % progress_every == 0 or existing_count == len(selected_ids)
+            existing_count % progress_every == 0 or existing_count >= len(selected_ids)
         ):
-            progress_callback(existing_count, len(selected_ids))
+            report_progress(min(existing_count, len(selected_ids) - 1))
 
         if missing_ids:
             missing_seeds = tuple(config.game_seeds[pair_id] for pair_id in missing_ids)
+            summary_writer = _AsyncSummaryWriter(write_intermediate_summary)
+            summary_writer.submit(dict(records_by_pair))
 
             def on_pair(pair_result: ParallelPairResult) -> None:
-                nonlocal pair_callbacks, summary
+                nonlocal pair_callbacks
                 pair_id = pair_result.matches[0].pair_id
                 if pair_id is not None:
-                    records_by_pair[pair_id] = store.pair_games(pair_id)
+                    pair_records = pair_result.records
+                    if pair_records is None:
+                        pair_records = store.pair_games(pair_id)
+                    records_by_pair[pair_id] = sorted(
+                        (dict(record) for record in pair_records),
+                        key=lambda record: record.get("game_in_pair", -1),
+                    )
                 if pair_callback is not None:
                     pair_callback(pair_result)
                 pair_callbacks += 1
                 completed_now = existing_count + pair_callbacks
                 if progress_callback is not None and (
                     completed_now % progress_every == 0
-                    or completed_now == len(selected_ids)
+                    or completed_now >= len(selected_ids)
                 ):
-                    progress_callback(completed_now, len(selected_ids))
-                if pair_callbacks % summary_every == 0:
-                    summary = save_summary()
+                    report_progress(min(completed_now, len(selected_ids) - 1))
+                if (
+                    pair_callbacks % summary_every == 0
+                    and completed_now < len(selected_ids)
+                ):
+                    # Hand the writer a shallow snapshot only at checkpoints.
+                    # The final pair is always written by the authoritative
+                    # synchronous close path below, so bootstrap never runs
+                    # twice for one finish.
+                    summary_writer.submit(dict(records_by_pair))
 
             try:
-                if config.execution is not None:
-                    if config.execution.get("backend") == "native_cuda_pool":
-                        from .evaluation_pool import evaluate_pooled as evaluate_execution
-                    else:
-                        from .evaluation_batch import evaluate_batched as evaluate_execution
-                    execution_stats.update(evaluate_execution(
-                        config, missing_ids, root,
-                        failure_dir or output_path.parent / "failures" / output_path.stem,
-                        on_pair))
-                else:
-                    evaluate_policies_parallel(
-                        config.policy_a,
-                        config.policy_b,
-                        missing_seeds,
-                        workers=config.workers,
-                        device=config.device,
-                        policy_seed_base=config.policy_seed_base,
-                        max_completed_turns=config.max_completed_turns,
-                        failure_dir=failure_dir or output_path.parent / "failures" / output_path.stem,
-                        progress_callback=None,
-                        adjudicate_deterministic_policy_cycles=(
-                            config.adjudicate_deterministic_policy_cycles
-                        ),
-                        pair_ids=missing_ids,
-                        pair_callback=on_pair,
-                        game_log_dir=root,
-                    )
-            except KeyboardInterrupt:
-                # Per-game JSONL is authoritative; refresh the summary from
-                # every complete line before returning control to the CLI.
-                save_summary(refresh_from_disk=True)
-                raise
+                try:
+                    if any(
+                        spec.kind == "kirameki"
+                        for spec in (config.policy_a, config.policy_b)
+                    ):
+                        failure_path = (
+                            failure_dir
+                            or output_path.parent / "failures" / output_path.stem
+                        )
+                        from .kirameki_engine import evaluate_kirameki_pairs
 
-        store.invalidate()
+                        execution_stats.update(evaluate_kirameki_pairs(
+                            config, missing_ids, root, failure_path,
+                            pair_callback=on_pair,
+                        ))
+                    elif config.execution is not None:
+                        failure_path = (
+                            failure_dir
+                            or output_path.parent / "failures" / output_path.stem
+                        )
+                        if config.execution.get("backend") == "native_cuda_pool":
+                            from .evaluation_pool import evaluate_pooled
+                            execution_stats.update(evaluate_pooled(
+                                config, missing_ids, root, failure_path, on_pair,
+                                checkpoint_digests=checkpoint_digests,
+                                include_replay=pair_callback is not None,
+                            ))
+                        else:
+                            from .evaluation_batch import evaluate_batched
+                            execution_stats.update(evaluate_batched(
+                                config, missing_ids, root, failure_path, on_pair
+                            ))
+                    else:
+                        evaluate_policies_parallel(
+                            config.policy_a,
+                            config.policy_b,
+                            missing_seeds,
+                            workers=config.workers,
+                            device=config.device,
+                            policy_seed_base=config.policy_seed_base,
+                            max_completed_turns=config.max_completed_turns,
+                            failure_dir=failure_dir or output_path.parent / "failures" / output_path.stem,
+                            progress_callback=None,
+                            adjudicate_deterministic_policy_cycles=(
+                                config.adjudicate_deterministic_policy_cycles
+                            ),
+                            pair_ids=missing_ids,
+                            pair_callback=on_pair,
+                            game_log_dir=root,
+                        )
+                except KeyboardInterrupt:
+                    summary_writer.close(raise_errors=False)
+                    # The pair writer has closed. Include any pairs published
+                    # just before the interrupt in the intermediate summary.
+                    store.invalidate()
+                    records = {
+                        pair_id: sorted(
+                            game_records,
+                            key=lambda record: record.get("game_in_pair", -1),
+                        )
+                        for pair_id, game_records in store.games().items()
+                    }
+                    atomic_write_json(output_path, build_summary(records))
+                    raise
+                except BaseException:
+                    summary_writer.close(raise_errors=False)
+                    raise
+                else:
+                    summary_writer.close()
+            finally:
+                summary_writer.close(raise_errors=False)
+
+        from .alphazero_recording import sha256, sync_directory_tree
+        sync_directory_tree(root)
         records = {
             pair_id: sorted(game_records, key=lambda record: record.get("game_in_pair", -1))
-            for pair_id, game_records in store.games().items()
+            for pair_id, game_records in records_by_pair.items()
         }
-        summary = _evaluation_summary_from_records(
-            config,
-            records,
-            output_path=output_path,
-            game_log_root=root,
-            elapsed_seconds=time.perf_counter() - started,
-        )
-        summary["checkpoint_identity"] = identities
-        if execution_stats:
-            summary["execution_stats"] = execution_stats
-        elif not missing_ids and "execution_stats" in previous_summary:
+        summary = build_summary(records)
+        if not missing_ids and "execution_stats" in previous_summary:
             summary["execution_stats"] = previous_summary["execution_stats"]
         atomic_write_json(output_path, summary)
+        if record_completion and summary["passed"]:
+            atomic_write_json(root / "completion.json", {
+                "summary_sha256": sha256(output_path),
+                "pair_logs_digest": _pair_log_digest(root, len(config.game_seeds)),
+            })
+        report_progress(len(selected_ids))
         return FixedEvaluationRun(summary, records, output_path, root)
     finally:
         _unlock_evaluation_directory(lock_descriptor)

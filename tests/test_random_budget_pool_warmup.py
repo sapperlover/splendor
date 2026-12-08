@@ -10,6 +10,7 @@ from test_random_budget_iteration import archive, driver_case
 from splendor import random_budget_iteration as iteration
 from splendor.alphazero_checkpoint import load_alphazero_checkpoint
 from splendor.alphazero_recording import read_json, sha256
+from splendor.alphazero_replay import _write_index_state
 from splendor.offline_train import make_index
 
 
@@ -32,9 +33,13 @@ def warmup_case(tmp_path, monkeypatch):
             generated[str(root)] = [archive(root / "games", config.round_index, config.round_index % 2, mixed=True)]
         return {"completed_games": 1, "missing_games": 0}
 
+    def build(runs, *, state_path, **kwargs):
+        records = generated[str(runs[0].root)]
+        _write_index_state(state_path, records)
+        return make_index({"games": records}, 1024**2)
+
     monkeypatch.setattr(iteration, "generate", collect)
-    monkeypatch.setattr(iteration, "build_replay_index", lambda runs, **_: make_index(
-        {"games": generated[str(runs[0].root)]}, 1024**2))
+    monkeypatch.setattr(iteration, "build_replay_index", build)
     return cfg
 
 

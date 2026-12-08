@@ -19,6 +19,16 @@ ROOT_FIELDS = ("global_features", "player_id", "value_target", "candidate_offset
                "valid_world_count", "per_world_root_visit_counts", "per_world_root_value_sums")
 
 
+def _session_sha256(path: Path, cache: dict[str, str]) -> str:
+    """Hash file contents once per prepare_round_targets call (no cross-run mtime cache)."""
+    key = str(path.resolve())
+    digest = cache.get(key)
+    if digest is None:
+        digest = sha256(path)
+        cache[key] = digest
+    return digest
+
+
 def _archive_identity(game):
     return _digest([game["path"], game["size"], game["mtime_ns"], game["decision_count"]])
 
@@ -90,6 +100,7 @@ def prepare_round_targets(root, manifest_path, snapshot, *, lam, collection_roun
     """Publish labels by source collection and bind the active Train rows to this round."""
     if type(workers) is not int or workers <= 0:
         raise ValueError("online lambda workers must be a positive integer")
+    session_digests: dict[str, str] = {}
     groups = {}
     for game in snapshot["games"]:
         if game["split"] == "train":
@@ -110,7 +121,7 @@ def prepare_round_targets(root, manifest_path, snapshot, *, lam, collection_roun
             if committed is not None or expected_source is not None:
                 raise ValueError(f"Committed round λ labels are missing: {folder}")
             _write_source(folder, identity, games, teacher_sha, workers=workers)
-        source_sha = sha256(source_path)
+        source_sha = _session_sha256(source_path, session_digests)
         if expected_source is not None and expected_source != source_sha:
             raise ValueError(f"Frozen λ source manifest changed: {source_path}")
         source = read_json(source_path)
@@ -119,7 +130,8 @@ def prepare_round_targets(root, manifest_path, snapshot, *, lam, collection_roun
         stored = []
         for name, dtype in (("targets", np.float32), ("mask", np.bool_)):
             path = folder / f"{name}.npy"
-            if sha256(path) != source["sha256"][name]:
+            digest = _session_sha256(path, session_digests)
+            if digest != source["sha256"][name]:
                 raise ValueError(f"Frozen λ {name} changed: {path}")
             array = np.load(path, mmap_mode="r", allow_pickle=False)
             if array.dtype != dtype or array.shape != (source["positions"],):

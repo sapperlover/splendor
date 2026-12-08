@@ -47,6 +47,8 @@ conda run --no-capture-output -n splendor env PYTHONPATH=src python \
 
 主进程保持原抽样顺序，checkpoint仅提交已消费batch的采样RNG；中断时未消费的预取丢弃，恢复重算。`training_workers`是执行参数，不进入训练身份；现有目标训练器保留旧数据／checkpoint digest，旧`offline_train`也允许省略该字段的历史配置恢复。实际执行worker与缓存记录在会话source或运行记录中。
 
+`offline_objectives` 和 `offline_outcome` 在收尾时从已保存的步级 checkpoint 复制到临时文件，同步文件后原子发布 `final.pt`，同步 checkpoint 目录后再记录完成。Outcome 已记录完成但最终副本缺失或损坏时，会用通过现有身份校验的终点 checkpoint 和留出验证记录重新发布。
+
 共享回传为每个训练 worker 分配两个可复用的结果槽。训练器在获取下一批前消费当前批；诊断若要跨批保存结果，需在当前批内复制数组。关闭预取器后，仍由 NumPy 视图引用的映射随最后一个视图释放。可设置 `SPLENDOR_LEGACY_OUTPUT_JOB=1` 切回 Pipe 回传做对照，并用 `SPLENDOR_LEGACY_PREFETCH_JOB=1` 单独切换任务提交方式。
 
 ## 冻结发布与当前队列

@@ -38,13 +38,14 @@ def main():
         elapsed = time.perf_counter() - started
         record = {"event": "anchor_progress", "panel": output.stem, "completed_pairs": completed, "total_pairs": total,
                   "new_pairs_this_session": max(completed - baseline, 0), "elapsed_seconds": elapsed}
-        recorder.event(record)
         if completed % args.progress_every == 0 or completed == total:
+            recorder.event(record)
             print(f"{output.stem}: {completed}/{total} pairs 本次新增 {record['new_pairs_this_session']}，{elapsed:.1f}s", flush=True)
     try:
         with recorder.stage("external_anchor_evaluation"):
             result = run_fixed_evaluation(
-                config, output, resume=args.resume, summary_every=args.summary_every, progress_callback=progress
+                config, output, resume=args.resume, summary_every=args.summary_every,
+                progress_every=args.progress_every, progress_callback=progress,
             )
             summary = result.summary
     except BaseException as caught:

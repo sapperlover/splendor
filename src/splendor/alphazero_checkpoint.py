@@ -15,6 +15,8 @@ Everything stored here is a basic Python value or a tensor so the existing
 from __future__ import annotations
 
 import hashlib
+import os
+import shutil
 from dataclasses import asdict, dataclass
 from os import PathLike
 from pathlib import Path
@@ -24,6 +26,7 @@ import torch
 from torch import nn
 
 from .actor_critic import ActorCritic, build_actor_critic
+from .alphazero_recording import fsync_directory
 from .features import FEATURE_SCHEMA_VERSION
 from .replay import RULESET_ID
 from .rng import RngState
@@ -129,6 +132,20 @@ def load_alphazero_checkpoint(
     )
 
 
+def publish_final_checkpoint(checkpoint: Path) -> None:
+    """Atomically publish an already saved step checkpoint as final.pt."""
+    final = checkpoint.with_name("final.pt")
+    temporary = final.with_suffix(".pt.tmp")
+    try:
+        shutil.copyfile(checkpoint, temporary)
+        with temporary.open("rb") as handle:
+            os.fsync(handle.fileno())
+        temporary.replace(final)
+        fsync_directory(final.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def save_alphazero_checkpoint(
     path: str | PathLike[str],
     *,
@@ -181,8 +198,19 @@ def save_alphazero_checkpoint(
         "metadata": dict(metadata or {}),
     }
     temporary = checkpoint_path.with_suffix(checkpoint_path.suffix + ".tmp")
-    torch.save(payload, temporary)
-    temporary.replace(checkpoint_path)
+    try:
+        with temporary.open("wb") as handle:
+            torch.save(payload, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(checkpoint_path)
+        directory = os.open(checkpoint_path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        temporary.unlink(missing_ok=True)
     return {
         "algorithm": ALGORITHM,
         "schema": CHECKPOINT_SCHEMA,

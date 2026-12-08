@@ -9,16 +9,20 @@ import json
 import math
 import multiprocessing as mp
 import os
+import queue
 import resource
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+import uuid
+import zipfile
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, as_completed, wait
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -50,6 +54,103 @@ _TURN_LIMIT_RETRY_PROTOCOL = "mcts-selfplay-turn-limit-retry-v1"
 
 class _TurnLimitReached(RuntimeError):
     """A self-play attempt exhausted its engineering budget without a result."""
+
+
+class _AsyncGameWriter:
+    """Bounded single-thread archive writer with full pre-publish validation."""
+
+    _STOP = object()
+
+    def __init__(self, root: Path, *, maxsize: int = 64) -> None:
+        self.root = Path(root)
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=maxsize)
+        self._error: BaseException | None = None
+        self._traceback: str | None = None
+        self._closed = False
+        self._published_count = 0
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._run, name="selfplay-archive-writer", daemon=True)
+        self._thread.start()
+
+    @property
+    def published_count(self) -> int:
+        with self._lock:
+            return self._published_count
+
+    def _raise_if_failed(self) -> None:
+        if self._error is not None:
+            raise self._error
+
+    def submit(
+        self,
+        game_id: int,
+        arrays: Mapping[str, np.ndarray],
+        summary: dict[str, Any],
+        *,
+        validate_kwargs: Mapping[str, Any] | None = None,
+    ) -> None:
+        while True:
+            self._raise_if_failed()
+            try:
+                self._queue.put((game_id, arrays, summary, validate_kwargs), timeout=0.05)
+                return
+            except queue.Full:
+                continue
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            try:
+                if item is self._STOP:
+                    return
+                if self._error is not None:
+                    continue
+                game_id, arrays, summary, validate_kwargs = item
+                started = time.perf_counter()
+                if validate_kwargs is not None:
+                    validate_game_arrays(
+                        {name: value for name, value in arrays.items() if name != "metadata_json"},
+                        **validate_kwargs,
+                    )
+                path = commit_game(self.root, game_id, arrays, fsync=False)
+                elapsed = time.perf_counter() - started
+                stamp = archive_stamp(path.stat())
+                with self._lock:
+                    summary["bytes"] = stamp.size
+                    summary["archive_stamp"] = stamp
+                    summary["write_seconds"] += elapsed
+                    summary["async_write_seconds"] = elapsed
+                    self._published_count += 1
+            except BaseException as error:
+                if self._error is None:
+                    import traceback
+                    self._error = error
+                    self._traceback = traceback.format_exc()
+            finally:
+                self._queue.task_done()
+
+    def snapshot(self, summary: Mapping[str, Any]) -> dict[str, Any]:
+        """Copy a summary consistently while the writer may finalize it."""
+        with self._lock:
+            return dict(summary)
+
+    def close(self, *, raise_errors: bool = True) -> None:
+        if self._closed:
+            if raise_errors:
+                self._raise_if_failed()
+            return
+        while True:
+            try:
+                self._queue.put(self._STOP, timeout=0.05)
+                break
+            except queue.Full:
+                if not self._thread.is_alive():
+                    break
+                continue
+        self._thread.join()
+        self._closed = True
+        if raise_errors:
+            self._raise_if_failed()
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,14 +353,20 @@ def _sha256(path: Path) -> str:
 
 
 def _atomic_json(path: Path, value: Mapping[str, Any]) -> None:
+    from .alphazero_recording import fsync_directory
+
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        json.dump(value, handle, ensure_ascii=False, sort_keys=True, indent=2)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    temporary.replace(path)
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            json.dump(value, handle, ensure_ascii=False, sort_keys=True, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+        fsync_directory(path.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _split(config: FastSelfPlayConfig, game_id: int) -> str:
@@ -545,10 +652,13 @@ class _GameSession:
         self.job = None
         self.encoded = None
 
-    def commit(self, root: Path, fingerprint: str, checkpoint_sha: str) -> dict[str, Any]:
+    def commit(self, root: Path, fingerprint: str, checkpoint_sha: str, *,
+               writer: _AsyncGameWriter | None = None, fsync: bool = True) -> dict[str, Any]:
         terminal = self.stepper.terminal
         if terminal is None:
             raise RuntimeError("cannot commit an incomplete game")
+        if not self.records:
+            raise RuntimeError("cannot commit a game without decisions")
         label_terminal_values(self.records, terminal)
         metadata = {
             "data_schema": self.config.data_schema, "feature_schema_version": FEATURE_SCHEMA_VERSION,
@@ -570,7 +680,19 @@ class _GameSession:
             "trace": self.stepper.trace,
             "collection_seconds": time.perf_counter() - self.started,
         }
+        v3_counts = None
         if self.config.data_schema == DATA_SCHEMA_V3:
+            v3_counts = {
+                "low_budget_decisions": int(sum(bool(r["low_budget"]) for r in self.records)),
+                "full_budget_decisions": int(sum(
+                    bool(r["searchable"]) and not bool(r["low_budget"]) for r in self.records)),
+                "forced_playouts": int(sum(
+                    np.sum(r["per_world_forced_playouts"]) for r in self.records)),
+                "pruned_visits": int(sum(
+                    np.sum(r["per_world_root_visit_counts"])
+                    - np.sum(r["per_world_policy_target_counts"]) for r in self.records)),
+            }
+            metadata.update(v3_counts)
             metadata["search_training"] = self.config.search_training()
         if self.seed_attempt:
             metadata["game_seed_attempt"] = self.seed_attempt
@@ -578,21 +700,46 @@ class _GameSession:
             metadata["search_diagnostics"] = self.search_diagnostics
         write_started = time.perf_counter()
         arrays = pack_game(self.records, metadata, self.config.search_config.determinizations)
-        validate_game_arrays({name: value for name, value in arrays.items() if name != "metadata_json"},
-                             metadata, expected_game_id=self.game_id, fingerprint=fingerprint,
-                             simulations=self.config.search_config.simulations,
-                             worlds=self.config.search_config.determinizations,
-                             split=metadata["split"])
-        path = commit_game(root, self.game_id, arrays)
-        return {"game_id": self.game_id, "decisions": len(self.records),
-                "policy_samples": metadata["policy_samples"], "bytes": path.stat().st_size,
-                "simulations": sum(r["simulations"] for r in self.records),
-                "write_seconds": time.perf_counter() - write_started,
-                "root_encoding_seconds": self.root_encoding_seconds,
-                "real_rule_seconds": self.real_rule_seconds,
-                "search_rule_seconds": sum(p.stats.rule_seconds for p in self.policies),
-                "native_encoding_seconds": sum(p.stats.feature_seconds for p in self.policies),
-                "native_compute_seconds": sum(getattr(p, "native_compute_seconds", 0.0) for p in self.policies)}
+        summary = {
+            "game_id": self.game_id, "decisions": len(self.records),
+            "policy_samples": metadata["policy_samples"],
+            "bytes": sum(value.nbytes for value in arrays.values()),
+            "simulations": sum(r["simulations"] for r in self.records),
+            "write_seconds": time.perf_counter() - write_started,
+            "root_encoding_seconds": self.root_encoding_seconds,
+            "real_rule_seconds": self.real_rule_seconds,
+            "search_rule_seconds": sum(p.stats.rule_seconds for p in self.policies),
+            "native_encoding_seconds": sum(p.stats.feature_seconds for p in self.policies),
+            "native_compute_seconds": sum(getattr(p, "native_compute_seconds", 0.0) for p in self.policies),
+            "winner_ids": list(metadata["terminal_result"]["winner_ids"]),
+            "split": metadata["split"],
+            "search_seconds_sum": sum(p.stats.total_seconds for p in self.policies),
+            "logical_model_positions": sum(p.stats.model_positions for p in self.policies),
+        }
+        if v3_counts is not None:
+            summary.update(v3_counts)
+        validate_kwargs = {
+            "metadata": metadata,
+            "expected_game_id": self.game_id,
+            "fingerprint": fingerprint,
+            "simulations": self.config.search_config.simulations,
+            "worlds": self.config.search_config.determinizations,
+            "split": metadata["split"],
+        }
+        if writer is not None:
+            submitted = time.perf_counter()
+            writer.submit(self.game_id, arrays, summary, validate_kwargs=validate_kwargs)
+            summary["write_seconds"] += time.perf_counter() - submitted
+        else:
+            validate_game_arrays(
+                {name: value for name, value in arrays.items() if name != "metadata_json"},
+                **validate_kwargs,
+            )
+            path = commit_game(root, self.game_id, arrays, fsync=fsync)
+            summary["bytes"] = path.stat().st_size
+            summary["archive_stamp"] = archive_stamp(path.stat())
+            summary["write_seconds"] = time.perf_counter() - write_started
+        return summary
 
 
 def _replace_truncated_game(session: _GameSession, root: Path, fingerprint: str) -> _GameSession:
@@ -737,6 +884,8 @@ def _collect_group(
             started = time.perf_counter()
             window_cpu_started = _cpu_seconds()
             window_start_snapshot = _live_snapshot(evaluator, batcher, (), 0, 0)
+    writer = _AsyncGameWriter(root)
+    failed_run: BaseException | None = None
     todo = iter(game_ids)
     active: dict[int, _GameSession] = {}
     completed: list[dict[str, Any]] = []
@@ -789,13 +938,15 @@ def _collect_group(
                         raise
                     active[game_id] = session = failed = _replace_truncated_game(session, root, fingerprint)
                 if session.stepper.terminal is not None:
-                    game_summary = session.commit(root, fingerprint, checkpoint_sha)
+                    game_summary = session.commit(root, fingerprint, checkpoint_sha, writer=writer)
                     finished_simulations += game_summary["simulations"]
                     completed.append(game_summary)
                     decision_latencies_ms.extend(session.decision_latencies_ms)
                     del active[game_id]
                     if on_game_complete is not None:
-                        on_game_complete(completed_before + len(completed), config.num_games)
+                        published_now = completed_before + writer.published_count
+                        if published_now > completed_before:
+                            on_game_complete(published_now, config.num_games)
             if batcher is not None:
                 jobs = [session.job for session in active.values() if session.job is not None]
                 jobs = [job for job in jobs if job.pending_rows(False) or job.pending_rows(True)]
@@ -866,6 +1017,7 @@ def _collect_group(
                                **_live_snapshot(evaluator, batcher, active.values(),
                                                 finished_simulations, len(completed))})
     except Exception as error:
+        failed_run = error
         import traceback
         error_text = traceback.format_exc()
         try:
@@ -952,6 +1104,8 @@ def _collect_group(
             # Failure recording must never replace the search exception.
             pass
         raise
+    finally:
+        writer.close(raise_errors=failed_run is None)
     window_ended = time.perf_counter()
     window_cpu_ended = _cpu_seconds()
     window_end_snapshot = _live_snapshot(evaluator, batcher, active.values(),
@@ -964,7 +1118,7 @@ def _collect_group(
         "completed": completed, "wall_seconds": time.perf_counter() - started,
         "initialization_seconds": initialization_seconds,
         "decision_latencies_ms": decision_latencies_ms,
-        "inference": evaluator.stats.to_dict(),
+        "inference": _inference_stats(evaluator),
         "counters": window_end_snapshot,
         "window": None if window_control is None else {
             "started_at": started, "ended_at": window_ended,
@@ -977,6 +1131,309 @@ def _collect_group(
         "cpu_peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         "gpu_peak_bytes": torch.cuda.max_memory_allocated() if device == "cuda" else 0,
     }
+
+
+def _inference_stats(evaluator: Any) -> dict[str, Any]:
+    snapshot = getattr(evaluator, "stats_dict", None)
+    return snapshot() if callable(snapshot) else evaluator.stats.to_dict()
+
+
+def _read_game_header(path: Path) -> dict[str, Any]:
+    with np.load(path, allow_pickle=False) as archive:
+        metadata = json.loads(archive["metadata_json"].tobytes().decode("utf-8"))
+    if not isinstance(metadata, dict):
+        raise ValueError("game metadata is not an object")
+    return metadata
+
+
+def _quarantine_corrupt_game(path: Path) -> None:
+    quarantine = path.parent / ".corrupt_quarantine"
+    quarantine.mkdir(parents=True, exist_ok=True)
+    target = quarantine / f"{path.name}.{time.time_ns()}.{uuid.uuid4().hex}.corrupt"
+    os.replace(path, target)
+
+
+def _archive_error_is_io(error: BaseException) -> bool:
+    return isinstance(error, OSError) or isinstance(error.__cause__, OSError)
+
+
+def _archive_error_is_corruption(error: BaseException) -> bool:
+    if _archive_error_is_io(error):
+        return False
+    return isinstance(error, (
+        zipfile.BadZipFile, EOFError, KeyError, UnicodeError,
+        json.JSONDecodeError, ValueError,
+    ))
+
+
+def _scan_one_committed(item, *, config, manifest, search_training):
+    """Validate one existing archive on startup/resume; quarantine if unusable."""
+    game_id, path, seed_attempt = item
+    try:
+        _, counts, verified = _validate_committed(
+            (game_id, path, seed_attempt),
+            config=config,
+            manifest=manifest,
+            search_training=search_training,
+            replay=False,
+        )
+    except Exception as error:
+        if _archive_error_is_io(error):
+            raise OSError(f"failed to read committed game archive {path}: {error}") from error
+        if not _archive_error_is_corruption(error):
+            raise
+        _quarantine_corrupt_game(path)
+        return game_id, path, None, None
+    return game_id, path, counts, verified
+
+
+def _cleanup_and_scan_committed(
+    root: Path, config: FastSelfPlayConfig, manifest: Mapping[str, Any],
+    attempts: Mapping[int, int], *, validation_workers: int = 1,
+) -> tuple[dict[int, Path], dict[int, dict[str, Any]], dict[Path, VerifiedArchive]]:
+    """Remove interrupted temporaries and fully validate existing archives on resume.
+
+    Every pre-existing archive is validated once (full array checks plus identity)
+    before it can be trusted as a ``VerifiedArchive`` or reused for summary totals.
+    Missing arrays, corrupt zips, or mismatched identities are quarantined and
+    re-collected.
+    """
+
+    games_root = root / "games"
+    if not games_root.is_dir():
+        return {}, {}, {}
+    for temporary in games_root.glob(".*.tmp"):
+        temporary.unlink(missing_ok=True)
+    candidates: list[tuple[int, Path, int]] = []
+    for path in sorted(games_root.glob("game-*.npz")):
+        try:
+            game_id = int(path.stem.removeprefix("game-"))
+            if not 0 <= game_id < config.num_games or path != game_path(root, game_id):
+                raise ValueError("unexpected committed game path")
+        except Exception:
+            _quarantine_corrupt_game(path)
+            continue
+        candidates.append((game_id, path, attempts.get(game_id, 0)))
+    if not candidates:
+        return {}, {}, {}
+    search_training = config.search_training() if config.data_schema == DATA_SCHEMA_V3 else None
+    scanner = partial(_scan_one_committed, config=config, manifest=manifest,
+                      search_training=search_training)
+    paths: dict[int, Path] = {}
+    counts_by_game: dict[int, dict[str, Any]] = {}
+    verified_by_path: dict[Path, VerifiedArchive] = {}
+    for game_id, path, counts, archive in validate_archives(scanner, tuple(candidates), validation_workers):
+        if counts is None or archive is None:
+            continue
+        paths[game_id] = path
+        counts_by_game[game_id] = counts
+        verified_by_path[path] = archive
+    return paths, counts_by_game, verified_by_path
+
+
+def _latency_summary(values: Sequence[float]) -> dict[str, int | float]:
+    if not values:
+        return {"count": 0, "mean_ms": 0.0, "p50_ms": 0.0, "p95_ms": 0.0,
+                "p99_ms": 0.0, "max_ms": 0.0}
+    ordered = sorted(values)
+    def percentile(fraction: float) -> float:
+        return ordered[min(len(ordered) - 1, max(0, math.ceil(len(ordered) * fraction) - 1))]
+    return {
+        "count": len(values),
+        "mean_ms": sum(values) / len(values),
+        "p50_ms": percentile(0.50),
+        "p95_ms": percentile(0.95),
+        "p99_ms": percentile(0.99),
+        "max_ms": ordered[-1],
+    }
+
+
+def _failure_summary(root: Path, committed: Collection[int]) -> dict[str, Any]:
+    failure_root = root / "failures"
+    batch_game_ids: set[int] = set()
+    failures_by_game: dict[int, str] = {}
+    outstanding_rows: dict[tuple[int, int, int], dict[int, int]] = {}
+    batch_failures = 0
+    for scene_path in failure_root.glob("batch-*.json"):
+        scene = json.loads(scene_path.read_text(encoding="utf-8"))
+        batch_failures += 1
+        batch_game_ids.update(scene.get("game_ids", []))
+    for scene_path in failure_root.glob("game-*.json"):
+        game_id = int(scene_path.stem.removeprefix("game-"))
+        scene = json.loads(scene_path.read_text(encoding="utf-8"))
+        failures_by_game[game_id] = scene.get("error_detail", "")
+    for scene_path in failure_root.glob("worker-*.json"):
+        scene = json.loads(scene_path.read_text(encoding="utf-8"))
+        detail = scene.get("error_detail", "")
+        failed_game_id = scene.get("failed_game_id")
+        for game in scene.get("games", []):
+            game_id = game["game_id"]
+            failures_by_game[game_id] = (detail if failed_game_id is None or
+                                         game_id == failed_game_id else "interrupted by worker failure")
+        for slot in scene.get("outstanding", []):
+            rows = {row["row"]: row["game_id"] for row in slot.get("rows", [])}
+            outstanding_rows[scene["worker_id"], slot["slot"], slot["generation"]] = rows
+            for game_id in rows.values():
+                failures_by_game.setdefault(game_id, detail)
+    owner_path = failure_root / "owner.json"
+    if owner_path.exists():
+        owner_scene = json.loads(owner_path.read_text(encoding="utf-8"))
+        if owner_scene.get("origin") == "inference" or (
+                "origin" not in owner_scene and owner_scene.get("requests") and
+                not owner_scene.get("error_detail", "").startswith("search worker ")):
+            batch_failures += 1
+            for request in owner_scene.get("requests", []):
+                rows = outstanding_rows.get((request["worker_id"], request["slot"],
+                                             request["generation"]), {})
+                batch_game_ids.update(rows[row] for row in range(
+                    request["row_offset"], request["row_offset"] + request["rows"])
+                    if row in rows)
+    failed_games = exceptions = engineering_truncations = 0
+    for game_id, detail in failures_by_game.items():
+        if game_id in committed:
+            continue
+        failed_games += 1
+        if detail == _TURN_LIMIT_ERROR:
+            engineering_truncations += 1
+        else:
+            exceptions += 1
+    return {
+        "failed_games": failed_games, "exceptions": exceptions,
+        "engineering_truncations": engineering_truncations,
+        "batch_failures": batch_failures, "batch_failure_game_ids": sorted(batch_game_ids),
+    }
+
+
+def _apply_status_summary(summary: dict[str, Any], root: Path,
+                          committed: Mapping[int, tuple[int, int]]) -> None:
+    status_path = root / "status.json"
+    if not status_path.exists():
+        return
+    status = json.loads(status_path.read_text(encoding="utf-8"))
+    summary.update({key: status[key] for key in (
+        "wall_seconds", "inference", "cpu_peak_rss_kib", "gpu_peak_bytes",
+        "peak_active_games", "peak_pending_requests", "decision_latency",
+        "root_encoding_seconds", "real_rule_seconds", "search_rule_seconds",
+        "native_encoding_seconds", "native_compute_seconds", "write_seconds",
+        "queue_wait_seconds", "worker_initialization_seconds_sum",
+        "worker_collection_wall_seconds_max", "native_batch_rows", "native_batch_batches",
+        "native_root_rows", "native_policy_rows", "native_value_rows", "native_wide_batches",
+        "peak_inflight_rows", "native_fill_seconds", "native_consume_seconds",
+        "pipeline_slots", "compile_failure_policy", "worker_compile",
+        "statistics_scope", "statistics_game_ids") if key in status})
+    measured_ids = status.get("statistics_game_ids")
+    if status.get("statistics_scope") == "collection_session" and isinstance(measured_ids, list):
+        measured = set(measured_ids)
+        if len(measured) != len(measured_ids) or not measured.issubset(committed):
+            raise ValueError("collection statistics refer to invalid game ids")
+        summary["statistics_complete"] = measured == set(committed)
+        summary["statistics_missing_game_ids"] = sorted(set(committed) - measured)
+        wall = summary.get("wall_seconds", 0.0)
+        summary["games_per_wall_second"] = len(measured) / wall if wall else 0.0
+        policy_samples = sum(committed[i][0] for i in measured)
+        simulations = sum(committed[i][1] for i in measured)
+        summary["policy_samples_per_wall_second"] = policy_samples / wall if wall else 0.0
+        summary["simulations_per_wall_second"] = simulations / wall if wall else 0.0
+    else:
+        summary["statistics_scope"] = "unknown"
+        summary["statistics_complete"] = False
+        for metric in ("games", "policy_samples", "simulations"):
+            summary[f"{metric}_per_wall_second"] = None
+
+
+def _populate_verified(verified: VerifiedCollection | None, manifest: Mapping[str, Any],
+                       paths: Mapping[int, Path], results: Sequence[Mapping[str, Any]],
+                       old_verified: Mapping[Path, VerifiedArchive]) -> None:
+    if verified is None:
+        return
+    completed = {game["game_id"]: game for result in results for game in result["completed"]}
+    verified.manifest = dict(manifest)
+    verified.archives.clear()
+    for game_id, path in paths.items():
+        if game_id in completed:
+            game = completed[game_id]
+            stamp = game.get("archive_stamp")
+            if stamp is None:
+                raise ValueError(f"new archive was not stamped after publish: {path}")
+            if archive_stamp(path.stat()) != stamp:
+                raise ValueError(f"new archive changed after publish: {path}")
+            verified.archives[path] = VerifiedArchive(
+                stamp,
+                game["split"],
+                int(game["decisions"]),
+                int(game["policy_samples"]),
+            )
+        else:
+            archive = old_verified.get(path)
+            if archive is None:
+                raise ValueError(f"existing archive was not verified before indexing: {path}")
+            if archive_stamp(path.stat()) != archive.stamp:
+                raise ValueError(f"committed game changed after startup validation: {path}")
+            verified.archives[path] = archive
+
+
+def _build_generation_summary(root: Path, config: FastSelfPlayConfig,
+                              manifest: Mapping[str, Any], paths: Mapping[int, Path],
+                              old_counts: Mapping[int, Mapping[str, Any]],
+                              results: Sequence[Mapping[str, Any]], attempts: Mapping[int, int],
+                              validation_workers: int, started: float) -> dict[str, Any]:
+    completed = {game["game_id"]: game for result in results for game in result["completed"]}
+    summary: dict[str, Any] = {
+        "protocol": PROTOCOL, "expected_games": config.num_games,
+        "completed_games": len(paths), "missing_games": config.num_games - len(paths),
+        "p0_wins": 0, "p1_wins": 0, "draws": 0,
+        "samples": 0, "policy_samples": 0, "simulations": 0,
+        "data_bytes": 0, "search_seconds_sum": 0.0, "logical_model_positions": 0,
+        "failed_games": 0, "exceptions": 0, "engineering_truncations": 0,
+        "batch_failures": 0, "batch_failure_game_ids": [],
+        "semantic_fingerprint": manifest["semantic_fingerprint"],
+        "statistics_scope": "unavailable", "statistics_complete": False,
+        "statistics_missing_game_ids": sorted(paths),
+        "games_per_wall_second": None, "policy_samples_per_wall_second": None,
+        "simulations_per_wall_second": None,
+    }
+    if config.data_schema == DATA_SCHEMA_V3:
+        summary.update(low_budget_decisions=0, full_budget_decisions=0,
+                       forced_playouts=0, pruned_visits=0)
+    committed: dict[int, tuple[int, int]] = {}
+    for game_id, path in paths.items():
+        if game_id in completed:
+            game = completed[game_id]
+            decisions = int(game["decisions"])
+            policy_samples = int(game["policy_samples"])
+            simulations = int(game["simulations"])
+            data_bytes = int(game["bytes"])
+            winners = game["winner_ids"]
+            summary["samples"] += decisions
+            summary["policy_samples"] += policy_samples
+            summary["simulations"] += simulations
+            summary["data_bytes"] += data_bytes
+            summary["search_seconds_sum"] += float(game.get("search_seconds_sum", 0.0))
+            summary["logical_model_positions"] += int(game.get("logical_model_positions", 0))
+            if config.data_schema == DATA_SCHEMA_V3:
+                for name in ("low_budget_decisions", "full_budget_decisions",
+                             "forced_playouts", "pruned_visits"):
+                    summary[name] += int(game.get(name, 0))
+            if len(winners) == 2:
+                summary["draws"] += 1
+            elif winners == [0]:
+                summary["p0_wins"] += 1
+            elif winners == [1]:
+                summary["p1_wins"] += 1
+            committed[game_id] = (policy_samples, simulations)
+        else:
+            counts = old_counts[game_id]
+            for name, count in counts.items():
+                if name in summary:
+                    summary[name] += count
+            committed[game_id] = (int(counts["policy_samples"]), int(counts["simulations"]))
+    summary.update(_failure_summary(root, committed))
+    _apply_status_summary(summary, root, committed)
+    summary["validation_seconds"] = time.perf_counter() - started
+    summary["validation_workers"] = min(validation_workers, len(paths))
+    summary["turn_limit_retries"] = sum(attempts.values())
+    summary["turn_limit_recovered_games"] = len(attempts.keys() & committed.keys())
+    return summary
 
 
 def _committed_paths(root: Path, num_games: int) -> dict[int, Path]:
@@ -1020,6 +1477,8 @@ def _check_committed_metadata(path, game_id, config, manifest, search_training, 
             (search_training is not None and not same_search_training(metadata.get("search_training"), search_training)) or
             metadata.get("semantic_fingerprint") != manifest["semantic_fingerprint"] or
             metadata.get("checkpoint_sha256") != manifest["checkpoint_identity"]["sha256"] or
+            metadata.get("run_id") != config.run_id or
+            metadata.get("round_index") != config.round_index or
             metadata.get("game_id") != game_id or
             type(recorded_attempt) is not int or recorded_attempt != seed_attempt or
             metadata.get("game_seed") != _game_seed(config, game_id, seed_attempt) or
@@ -1222,6 +1681,8 @@ def generate(
     each rejected attempt before replaying the same game ID.
     """
 
+    from .alphazero_recording import sync_directory_tree
+
     if progress_interval_seconds <= 0:
         raise ValueError("progress_interval_seconds must be positive")
     if type(validation_workers) is not int or validation_workers < 1:
@@ -1246,13 +1707,20 @@ def generate(
                 raise ValueError("cannot resume an empty run")
             manifest = build_manifest(config)
             _atomic_json(manifest_path, manifest)
-        complete = _committed_paths(root, config.num_games)
-        missing = tuple(game_id for game_id in range(config.num_games) if game_id not in complete)
-        if not missing:
-            return validate_run(root, validation_workers=validation_workers, verified=verified)
         fingerprint = manifest["semantic_fingerprint"]
         attempts = _retry_attempts(root, config, fingerprint)
-        _check_committed_games(complete, config, manifest, attempts)
+        complete, old_counts, old_verified = _cleanup_and_scan_committed(
+            root, config, manifest, attempts, validation_workers=validation_workers
+        )
+        missing = tuple(game_id for game_id in range(config.num_games) if game_id not in complete)
+        if not missing:
+            sync_directory_tree(root / "games")
+            summary = _build_generation_summary(
+                root, config, manifest, complete, old_counts, (), attempts,
+                validation_workers, time.perf_counter())
+            _populate_verified(verified, manifest, complete, (), old_verified)
+            _atomic_json(root / "summary.json", summary)
+            return summary
         if retry_turn_limits and resume:
             _adopt_turn_limit_failures(root, config, fingerprint, missing, attempts)
         retry_attempts = attempts if retry_turn_limits or attempts else None
@@ -1263,16 +1731,29 @@ def generate(
         groups = tuple(tuple(missing[i::config.execution.workers]) for i in range(config.execution.workers))
         groups = tuple(group for group in groups if group)
         checkpoint_sha = manifest["checkpoint_identity"]["sha256"]
+        last_reported_progress = -1
+
+        def in_flight_progress(done: int, total: int) -> None:
+            nonlocal last_reported_progress
+            if progress_callback is None:
+                return
+            # Never report 100% until every async archive is confirmed published.
+            capped = min(int(done), config.num_games - 1)
+            if capped > last_reported_progress and capped > 0:
+                last_reported_progress = capped
+                progress_callback(capped, total)
+
+        wrapped_progress = in_flight_progress if progress_callback is not None else None
         if config.execution.backend == "native_cuda_pool":
             from .multiworker_gpu import collect as collect_gpu_pool
             results, owner_stats = collect_gpu_pool(
                 config, root, missing, fingerprint, checkpoint_sha,
-                progress_callback, len(complete), retry_attempts=retry_attempts)
+                wrapped_progress, len(complete), retry_attempts=retry_attempts)
             results[0]["inference"] = owner_stats["inference"]
         elif len(groups) == 1:
             results = [_collect_group(
                 config, root, groups[0], fingerprint, checkpoint_sha,
-                completed_before=len(complete), on_game_complete=progress_callback, retry_attempts=retry_attempts,
+                completed_before=len(complete), on_game_complete=wrapped_progress, retry_attempts=retry_attempts,
             )]
         else:
             with mp.Manager() as manager:
@@ -1294,7 +1775,7 @@ def generate(
                                 )
                                 for future in finished:
                                     results.append(future.result())
-                                progress_callback(_committed_game_count(root), config.num_games)
+                                in_flight_progress(_committed_game_count(root), config.num_games)
                     except Exception:
                         stop_event.set()
                         for future in futures:
@@ -1319,20 +1800,12 @@ def generate(
                 hist[size] = hist.get(size, 0) + count
         batches = physical["physical_model_batches"]
         physical["mean_batch_size"] = physical["logical_model_positions"] / batches if batches else 0.0
-        import statistics
         latencies = [value for result in results for value in result["decision_latencies_ms"]]
-        ordered_latencies = sorted(latencies)
         status = {
             "statistics_scope": "collection_session",
             "statistics_game_ids": sorted(game["game_id"] for result in results for game in result["completed"]),
             "wall_seconds": time.perf_counter() - started,
-            "decision_latencies_ms": latencies,
-            "decision_latency": {
-                "count": len(latencies),
-                "p50_ms": statistics.median(latencies) if latencies else 0.0,
-                "p95_ms": ordered_latencies[min(len(latencies) - 1, int(len(latencies) * 0.95))] if latencies else 0.0,
-                "max_ms": max(latencies) if latencies else 0.0,
-            },
+            "decision_latency": _latency_summary(latencies),
             "root_encoding_seconds": sum(
                 game["root_encoding_seconds"] for result in results for game in result["completed"]),
             "real_rule_seconds": sum(
@@ -1388,7 +1861,21 @@ def generate(
             status["queue_backpressure_seconds"] = sum(
                 item["queue_backpressure_seconds"] for item in results)
         _atomic_json(status_path, status)
-        summary = validate_run(root, validation_workers=validation_workers, verified=verified)
+        final_paths = dict(complete)
+        for result in results:
+            for game in result["completed"]:
+                final_paths[game["game_id"]] = game_path(root, game["game_id"])
+        expected_ids = set(range(config.num_games))
+        published = _committed_paths(root, config.num_games)
+        if set(final_paths) != expected_ids or published != final_paths:
+            raise RuntimeError("collection did not publish every expected game archive")
+        sync_directory_tree(root / "games")
+        if progress_callback is not None:
+            progress_callback(config.num_games, config.num_games)
+        _populate_verified(verified, manifest, final_paths, results, old_verified)
+        summary = _build_generation_summary(
+            root, config, manifest, final_paths, old_counts, results, attempts,
+            validation_workers, time.perf_counter())
         _atomic_json(root / "summary.json", summary)
         return summary
     finally:

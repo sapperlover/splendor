@@ -139,7 +139,17 @@ def pack_game(records: Sequence[Mapping[str, Any]], metadata: Mapping[str, Any],
     return arrays
 
 
-def commit_game(root: Path, game_id: int, arrays: Mapping[str, np.ndarray]) -> Path:
+def commit_game(root: Path, game_id: int, arrays: Mapping[str, np.ndarray],
+                *, fsync: bool = True) -> Path:
+    """Atomically publish one game archive; callers may disable fsync explicitly.
+
+    The hidden temporary file plus ``os.replace`` prevents a reader from ever
+    observing a partially written archive.  ``fsync=True`` preserves power-loss
+    durability by default (including v1 entrypoints), while the fast v2 async
+    writer may opt into ``fsync=False`` and validate/quarantine archives on the
+    next start instead.
+    """
+
     destination = game_path(root, game_id)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
@@ -149,15 +159,17 @@ def commit_game(root: Path, game_id: int, arrays: Mapping[str, np.ndarray]) -> P
         with temporary.open("xb") as handle:
             np.savez_compressed(handle, **arrays)
             handle.flush()
-            os.fsync(handle.fileno())
+            if fsync:
+                os.fsync(handle.fileno())
         if destination.exists():
             raise FileExistsError(f"game {game_id} is already committed")
         os.replace(temporary, destination)
-        descriptor = os.open(destination.parent, os.O_RDONLY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        if fsync:
+            descriptor = os.open(destination.parent, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
     finally:
         temporary.unlink(missing_ok=True)
     return destination

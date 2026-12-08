@@ -13,8 +13,8 @@ from torch import nn
 from torch.nn.utils import clip_grad_norm_
 
 from .actor_critic import _packed_to_device, tensorize_state
-from .alphazero_train import (AlphazeroLearner, NonFiniteTrainingError, _cpu_scalar_sums,
-    _torch_batch, alphazero_loss_sums, label_statistics, metric_ratios)
+from .alphazero_train import (AlphazeroLearner, DeferredTrainingRecord, NonFiniteTrainingError,
+    _cpu_scalar_sums, _torch_batch, alphazero_loss_sums, label_statistics, metric_ratios)
 from .entity_attention import EntityAttention, EntityAttentionConfig
 from .features import EncodedStateBatch, GLOBAL_FEATURE_NAMES
 
@@ -164,10 +164,12 @@ class OutcomeLearner(AlphazeroLearner):
     outcome_target_source = 'network'
     outcome_teacher_step = None
 
-    def train_step(self, batch, *, references, value_batch=None, timing=None, **kwargs):
+    def train_step(self, batch, *, references, value_batch=None, timing=None,
+                   defer_scalar_readback=False, **kwargs):
         wdl = self.model.config.architecture == 'entity_attention_wdl_v1'
         if not wdl and self.outcome_targets is None:
-            return super().train_step(batch, references=references, value_batch=value_batch, timing=timing, **kwargs)
+            return super().train_step(batch, references=references, value_batch=value_batch,
+                                      timing=timing, defer_scalar_readback=defer_scalar_readback, **kwargs)
         if kwargs or value_batch is None:
             raise ValueError('Outcome fitting requires separate batches and no auxiliary objectives')
         if timing is not None:
@@ -242,14 +244,54 @@ class OutcomeLearner(AlphazeroLearner):
         norm_tensor = clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
         if timing is not None:
             timing.mark("scalar_readback")
-        sums = _cpu_scalar_sums(dict(
+        readback_tensors = dict(
             _finite_forward=finite_forward.to(dtype=torch.float32),
             _grad_norm=norm_tensor,
             policy_ce_sum=terms.policy_ce_sum,
             policy_weight_sum=terms.policy_weight_sum, entropy_sum=terms.entropy_sum,
             value_sq_sum=mse_sum, value_weight_sum=weight.sum(), **{metric+'_sum': train_sum},
             outcome_train_weight_sum=train_weight.sum(),
-            total_loss=total))
+            total_loss=total)
+        label_stats = label_statistics(batch)
+        value_label_stats = {key: value for key, value in label_statistics(value_batch).items()
+                             if key.startswith('value_')}
+        policy_batch_size = len(batch.value_targets)
+        value_batch_size = len(value_batch.value_targets)
+        learning_rate = float(self.optimizer.param_groups[0]['lr'])
+        outcome_target_source = self.outcome_target_source
+        outcome_teacher_step = self.outcome_teacher_step
+        value_objective = (('wdl_lambda' if self.outcome_targets is not None else 'wdl_mc')
+                           if wdl else 'scalar_lambda')
+        if defer_scalar_readback:
+            detached_tensors = {
+                name: torch.as_tensor(value).detach().reshape(())
+                for name, value in readback_tensors.items()
+            }
+            if timing is not None:
+                timing.mark("optimizer_step")
+            self.optimizer.step()
+            if timing is not None:
+                timing.mark("host_metrics")
+            self.round_train_step += 1
+            self.total_train_step += 1
+            round_train_step, total_train_step = self.round_train_step, self.total_train_step
+
+            def finalize(values, grad_norm, labels, value_labels):
+                return self._outcome_record_from_scalars(
+                    values, grad_norm=grad_norm, metric=metric, labels=labels,
+                    value_labels=value_labels, learning_rate=learning_rate,
+                    round_train_step=round_train_step, total_train_step=total_train_step,
+                    policy_batch_size=policy_batch_size, value_batch_size=value_batch_size,
+                    outcome_target_source=outcome_target_source,
+                    outcome_teacher_step=outcome_teacher_step,
+                    value_objective=value_objective,
+                )
+
+            return DeferredTrainingRecord(
+                detached_tensors, finalize, tuple(references),
+                round_train_step, total_train_step, label_stats, value_label_stats,
+            )
+        sums = _cpu_scalar_sums(readback_tensors)
         finite_ok = bool(sums.pop('_finite_forward'))
         norm = float(sums.pop('_grad_norm'))
         if not finite_ok:
@@ -263,18 +305,34 @@ class OutcomeLearner(AlphazeroLearner):
             timing.mark("host_metrics")
         self.round_train_step += 1
         self.total_train_step += 1
-        sums.update(label_statistics(batch))
-        sums.update({k:v for k,v in label_statistics(value_batch).items() if k.startswith('value_')})
+        return self._outcome_record_from_scalars(
+            sums, grad_norm=norm, metric=metric, labels=label_stats,
+            value_labels=value_label_stats, learning_rate=learning_rate,
+            round_train_step=self.round_train_step, total_train_step=self.total_train_step,
+            policy_batch_size=policy_batch_size, value_batch_size=value_batch_size,
+            outcome_target_source=outcome_target_source,
+            outcome_teacher_step=outcome_teacher_step,
+            value_objective=value_objective,
+        )
+
+    def _outcome_record_from_scalars(self, values, *, grad_norm, metric, labels,
+                                     value_labels, learning_rate, round_train_step,
+                                     total_train_step, policy_batch_size, value_batch_size,
+                                     outcome_target_source, outcome_teacher_step,
+                                     value_objective):
+        sums = dict(values)
+        sums.update(labels)
+        sums.update(value_labels)
         ratios = metric_ratios(sums)
         return sums | ratios | dict(event='train_step', round_index=self.round_index,
-            round_train_step=self.round_train_step, total_train_step=self.total_train_step,
-            grad_norm=norm, grad_clipped=norm>self.config.max_grad_norm,
-            learning_rate=float(self.optimizer.param_groups[0]['lr']),
-            batch_size=len(batch.value_targets)+len(value_batch.value_targets),
-            policy_batch_size=len(batch.value_targets), value_batch_size=len(value_batch.value_targets),
+            round_train_step=round_train_step, total_train_step=total_train_step,
+            grad_norm=grad_norm, grad_clipped=grad_norm>self.config.max_grad_norm,
+            learning_rate=learning_rate,
+            batch_size=policy_batch_size+value_batch_size,
+            policy_batch_size=policy_batch_size, value_batch_size=value_batch_size,
             training_mode='joint_separate_batches',
             **{metric:sums[metric+'_sum']/sums['outcome_train_weight_sum'] if sums['outcome_train_weight_sum'] else None},
             outcome_train_coverage=sums['outcome_train_weight_sum']/sums['value_weight_sum'],
-            outcome_target_source=self.outcome_target_source,
-            value_objective=('wdl_lambda' if self.outcome_targets is not None else 'wdl_mc') if wdl else 'scalar_lambda',
-            outcome_teacher_step=self.outcome_teacher_step)
+            outcome_target_source=outcome_target_source,
+            value_objective=value_objective,
+            outcome_teacher_step=outcome_teacher_step)

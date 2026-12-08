@@ -90,17 +90,22 @@ def run_node(source):
 @pytest.mark.parametrize('ranked,selected,seat,expected',[(True,'bga1000-v5','random',False),
     (False,'bga900-v2','random',False),(False,'bga1000-v5','random',True),
     (False,'bga1000-v5','0',False),(False,'bga1000-v5','1',False)])
-def test_lobby_checks_live_ranked_opponent_and_random_seat_before_click(ranked,selected,seat,expected):
+@pytest.mark.parametrize('ranked_label,start_label',[
+    ('Ranked game (counts toward your ELO)','Start game'),
+    ('排位对局（计入ELO）','开始对局'),
+])
+def test_lobby_checks_live_ranked_opponent_and_random_seat_before_click(ranked,selected,seat,expected,ranked_label,start_label):
     source='''let clicks=0;
 global.location={hostname:'kirameki-lab.com',pathname:'/play'};
-const ranked={checked:RANKED,closest:()=>({textContent:'Ranked game (counts toward your ELO)'})};
+const ranked={checked:RANKED,closest:()=>({textContent:RANKED_LABEL})};
 const opponent={value:SELECTED,options:[{value:'bga1000-v5'},{value:'bga900-v2'}]};
 const seat={value:SEAT,options:[{value:'0'},{value:'1'},{value:'random'}],'__reactProps$test':{value:SEAT}};
-const button={textContent:'Start game',disabled:false,click:()=>clicks++};
+const button={textContent:START_LABEL,disabled:false,click:()=>clicks++};
 global.document={querySelectorAll:s=>s.startsWith('input')?[ranked]:s==='select'?[opponent,seat]:[button]};
 const result=(SCRIPT)({level:'bga1000-v5',start:true});
 process.stdout.write(JSON.stringify({result,clicks}));
-'''.replace('RANKED',json.dumps(ranked)).replace('SELECTED',json.dumps(selected)).replace('SEAT',json.dumps(seat)).replace('SCRIPT',LOBBY_JS)
+'''.replace('RANKED_LABEL',json.dumps(ranked_label)).replace('START_LABEL',json.dumps(start_label)).replace(
+        'RANKED',json.dumps(ranked)).replace('SELECTED',json.dumps(selected)).replace('SEAT',json.dumps(seat)).replace('SCRIPT',LOBBY_JS)
     r=run_node(source)
     assert r['result']['ready']==expected and r['clicks']==int(expected)
 
@@ -221,7 +226,8 @@ global.window={};
 
 @pytest.mark.parametrize('shared_connection',[False,True])
 @pytest.mark.parametrize('old_winner',[0,-2])
-def test_watch_restarts_old_terminal_with_random_and_counts_only_new_game(monkeypatch,tmp_path,shared_connection,old_winner):
+@pytest.mark.parametrize('menu_label',['Menu','菜单'])
+def test_watch_restarts_old_terminal_with_random_and_counts_only_new_game(monkeypatch,tmp_path,shared_connection,old_winner,menu_label):
     import playwright.async_api
     import splendor.kirameki_autoplay as auto
     old=sample();old['state']['board'].update(game_over=True,winner=old_winner)
@@ -242,8 +248,8 @@ def test_watch_restarts_old_terminal_with_random_and_counts_only_new_game(monkey
             self.sends+=1
             self.snapshot=deepcopy(fresh);self.snapshot['moves']=['pass']
             self.snapshot['state']['board'].update(game_over=True,winner=-2)
-        def get_by_role(self,role,**kwargs):
-            assert role=='button';return self
+        def get_by_role(self,role,*,name):
+            assert role=='button' and name.fullmatch(menu_label);return self
         async def click(self,**kwargs):self.menu_clicks+=1;self.url='https://kirameki-lab.com/play?level=bga1000-v5'
         def locator(self,selector):
             assert selector=='select:has(option[value="random"])';return self

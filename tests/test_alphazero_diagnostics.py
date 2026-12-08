@@ -237,7 +237,7 @@ def test_external_panel_wrapper_preserves_config_and_resume_ledger(tmp_path, mon
     write_json(cfg, raw)
     output = tmp_path / "anchors/panel.json"
     seen = []
-    def fixed(config, path, *, resume, summary_every, progress_callback):
+    def fixed(config, path, *, resume, summary_every, progress_callback, progress_every=1):
         seen.append((config, resume))
         progress_callback(200 if resume else 0, 200)
         progress_callback(200, 200)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from os import PathLike
+import threading
 from typing import Any
 
 import numpy as np
@@ -22,6 +23,23 @@ from .features import (
 
 
 MODEL_WEIGHTS_FORMAT_VERSION = 1
+
+_NUMPY_TO_TORCH_DTYPE = {
+    np.dtype(np.bool_): torch.bool,
+    np.dtype(np.uint8): torch.uint8,
+    np.dtype(np.uint16): torch.uint16,
+    np.dtype(np.uint32): torch.uint32,
+    np.dtype(np.uint64): torch.uint64,
+    np.dtype(np.int8): torch.int8,
+    np.dtype(np.int16): torch.int16,
+    np.dtype(np.int32): torch.int32,
+    np.dtype(np.int64): torch.int64,
+    np.dtype(np.float16): torch.float16,
+    np.dtype(np.float32): torch.float32,
+    np.dtype(np.float64): torch.float64,
+}
+_PINNED_RING_SIZE = 8
+_pinned_rings = threading.local()
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +150,65 @@ class TorchStateBatch:
         )
 
 
+def _numpy_dtype_to_torch(dtype: np.dtype) -> torch.dtype:
+    normalized = np.dtype(dtype)
+    if normalized.byteorder not in ("=", "|"):
+        normalized = normalized.newbyteorder("=")
+    try:
+        return _NUMPY_TO_TORCH_DTYPE[normalized]
+    except KeyError as error:
+        raise TypeError(f"unsupported NumPy dtype for device upload: {dtype}") from error
+
+
+class _PinnedHostSlot:
+    __slots__ = ("tensor", "event")
+
+    def __init__(self) -> None:
+        self.tensor: Tensor | None = None
+        self.event: torch.cuda.Event | None = None
+
+
+class _PinnedHostRing:
+    """Small reusable pinned staging ring; an event guards each H2D copy."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self.slots = [_PinnedHostSlot() for _ in range(_PINNED_RING_SIZE)]
+        self.next_slot = 0
+
+    def begin(self, nbytes: int) -> tuple[_PinnedHostSlot, Tensor]:
+        slot = self.slots[self.next_slot]
+        self.next_slot = (self.next_slot + 1) % len(self.slots)
+        if slot.event is not None and not slot.event.query():
+            slot.event.synchronize()
+        if slot.tensor is None or slot.tensor.numel() < nbytes:
+            capacity = max(1, nbytes)
+            capacity = 1 << (capacity - 1).bit_length()
+            if slot.tensor is not None:
+                capacity = max(capacity, slot.tensor.numel() * 2)
+            slot.tensor = torch.empty(capacity, dtype=torch.uint8, pin_memory=True)
+        return slot, slot.tensor[:nbytes]
+
+    def record(self, slot: _PinnedHostSlot) -> None:
+        if slot.event is None:
+            slot.event = torch.cuda.Event()
+        slot.event.record()
+
+
+def _pinned_ring(device: torch.device) -> _PinnedHostRing:
+    rings = getattr(_pinned_rings, "by_device", None)
+    if rings is None:
+        rings = _pinned_rings.by_device = {}
+    index = device.index
+    if device.type == "cuda" and index is None:
+        index = torch.cuda.current_device()
+    key = (device.type, index)
+    ring = rings.get(key)
+    if ring is None:
+        ring = rings[key] = _PinnedHostRing(device)
+    return ring
+
+
 def copy_to_device(array: Any, device: torch.device | str | None) -> Tensor:
     """Move a NumPy array or tensor directly to ``device``."""
 
@@ -148,17 +225,21 @@ def _packed_to_device(arrays: dict[str, Any], device: torch.device) -> dict[str,
     packed_bytes = 0
     for name, value in arrays.items():
         array = np.asarray(value)
+        if array.dtype.byteorder not in ("=", "|"):
+            array = array.astype(array.dtype.newbyteorder("="))
         packed_bytes = (packed_bytes + 7) // 8 * 8
         specs.append((name, array, packed_bytes, array.nbytes))
         packed_bytes += array.nbytes
-    host = torch.empty(packed_bytes, dtype=torch.uint8, pin_memory=True)
+    ring = _pinned_ring(device)
+    slot, host = ring.begin(packed_bytes)
     host_bytes = host.numpy()
     for _name, array, offset, nbytes in specs:
         np.copyto(host_bytes[offset:offset + nbytes].view(array.dtype).reshape(array.shape), array)
     packed = host.to(device, non_blocking=True)
+    ring.record(slot)
     result = {}
     for name, array, offset, nbytes in specs:
-        dtype = torch.as_tensor(np.empty((0,), dtype=array.dtype)).dtype
+        dtype = _numpy_dtype_to_torch(array.dtype)
         result[name] = packed[offset:offset + nbytes].view(dtype).view(array.shape)
     return result
 

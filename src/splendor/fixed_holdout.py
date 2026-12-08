@@ -198,19 +198,33 @@ class FixedHoldout:
             model.train(was_training)
             torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = matmul_tf32, cudnn_tf32
 
-    def observe(self, model, checkpoint, iteration, step):
+    def _identified_result(self, checkpoint, iteration, step):
         checkpoint = Path(checkpoint)
         path = self.output / "rounds" / f"round-{iteration-1:03d}" / "fixed_holdout" / f"step-{step:09d}.json"
         identity = {"protocol": PROTOCOL, "panel_digest": self.manifest["digest"],
             "checkpoint": {"path": str(checkpoint.resolve()), "sha256": sha256(checkpoint)},
             "iteration": iteration, "step": step, "evaluator_sha256": sha256(Path(__file__))}
-        if path.exists():
-            result = read_json(path)
-            if any(result[k] != v for k, v in identity.items()):
-                raise ValueError("fixed holdout result identity changed")
-            if sha256(Path(result["per_game"]["path"])) != result["per_game"]["sha256"]:
-                raise ValueError("fixed holdout per-game statistics changed")
+        if not path.exists():
+            return None, path, identity
+        result = read_json(path)
+        # 60b7917 used the same evaluator before the backfill-only refactor.
+        compatible_evaluators = {
+            identity["evaluator_sha256"], "9f4bd280c354fd24a0d303a4039384e2f6ecb592ef51c08e5bd35c17262fa37b",
+        }
+        if (result["evaluator_sha256"] not in compatible_evaluators
+                or any(result[k] != v for k, v in identity.items() if k != "evaluator_sha256")):
+            raise ValueError("fixed holdout result identity changed")
+        if sha256(Path(result["per_game"]["path"])) != result["per_game"]["sha256"]:
+            raise ValueError("fixed holdout per-game statistics changed")
+        return result, path, identity
+
+    def observe(self, model, checkpoint, iteration, step):
+        result, path, identity = self._identified_result(checkpoint, iteration, step)
+        if result is not None:
             return result
+        return self._write_result(model, path, identity)
+
+    def _write_result(self, model, path, identity):
         result, per_game = self.evaluate(model)
         path.parent.mkdir(parents=True, exist_ok=True)
         stats = path.with_suffix(".npz")
@@ -222,13 +236,22 @@ class FixedHoldout:
             scope="complete fixed original validation games; original positive policy weights; all value positions",
             per_game={"path": str(stats.resolve()), "sha256": sha256(stats)})
         write_json(path, result)
-        print(json.dumps({"event": "fixed_holdout_evaluated", "iteration": iteration, "step": step,
+        print(json.dumps({"event": "fixed_holdout_evaluated", "iteration": identity["iteration"], "step": identity["step"],
             "kl": result["metrics"]["policy_kl"], "mse": result["metrics"]["value_mse"],
             "seconds": result["seconds"]}), flush=True)
         return result
 
-    def backfill(self, completed, steps):
+    def backfill_step(self, checkpoint, iteration, step):
+        result, path, identity = self._identified_result(checkpoint, iteration, step)
+        if result is not None:
+            return
+        # Loading a model initializes parameters; isolate the RNG use from training.
         devices = [self.device.index or 0] if self.device.type == "cuda" else []
+        with torch.random.fork_rng(devices=devices):
+            model = load_frozen_actor_critic_checkpoint(checkpoint, device=self.device)
+            self._write_result(model, path, identity)
+
+    def backfill(self, completed, steps):
         for row in completed:
             stage = self.output / "rounds" / f"round-{row['iteration']-1:03d}"
             snapshot = Path(row["snapshot"]["path"])
@@ -237,11 +260,7 @@ class FixedHoldout:
             check_disjoint(self.manifest, read_json(snapshot)["games"])
             for step in steps:
                 checkpoint = stage / "checkpoints" / ("initial.pt" if step == 0 else f"step-{step:09d}.pt")
-                # Loading a model initializes parameters; isolate that RNG use from online training.
-                with torch.random.fork_rng(devices=devices):
-                    model = load_frozen_actor_critic_checkpoint(checkpoint, device=self.device)
-                    self.observe(model, checkpoint, row["iteration"], step)
-                del model
+                self.backfill_step(checkpoint, row["iteration"], step)
 
 
 def main():

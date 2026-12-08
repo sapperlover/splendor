@@ -54,7 +54,7 @@ logits, values = frozen_model(batch.decisions)
 
 ## 提交、恢复与校验（区分 v1/v2）
 
-完整局先在内存收集，正式终局后填 z、做局内验证，再写同目录临时 NPZ、flush/fsync、原子 rename 并 fsync 目录。只有最终 `game-*.npz` 是提交事实；遗留 tmp 文件不被读取。manifest 冻结语义配置、checkpoint 内容 SHA 和规则/特征/RNG/seed/data 版本，并记录测量时 Git revision/dirty。v1 还记录关键行为文件 SHA，执行 workers 可覆盖；v2 的 config（包括 execution 拓扑）进入语义指纹，不允许照搬 v1 的改 workers 恢复方式。resume 核对对应协议的指纹和已提交局，只派发缺失 game_id；不跨协议、模型或设备混用。同一输出根使用进程退出自动释放的文件锁。
+完整局先在内存收集，正式终局后填 z、做局内验证，再写同目录临时 NPZ 并原子重命名。v1 逐局同步文件和目录。v2 后台写入，在本地 Linux 文件系统上于采集成功返回前统一同步。已齐全的恢复路径也执行该收尾同步。恢复读取正式的 `game-*.npz`。manifest 冻结语义配置、checkpoint 内容 SHA 和规则/特征/RNG/seed/data 版本，并记录测量时 Git revision/dirty。v1 还记录关键行为文件 SHA，执行 workers 可覆盖；v2 的 config（包括 execution 拓扑）进入语义指纹，不允许照搬 v1 的改 workers 恢复方式。resume 核对对应协议的指纹和已提交局，只派发缺失 game_id；不跨协议、模型或设备混用。同一输出根使用进程退出自动释放的文件锁。
 
 独立 `validate` 会检查所有已提交局的形状、dtype、有限值、候选索引、概率、按世界等权 target、预算、终局 z、split、身份及 replay 摘要；`inspect` 给出从归档重建的汇总。整个数据集即使缺失 status/summary，也能从已提交整局恢复。
 

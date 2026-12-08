@@ -8,7 +8,6 @@ import hashlib
 import json
 import math
 import os
-import shutil
 import sys
 import time
 from collections import Counter
@@ -19,7 +18,7 @@ from pathlib import Path
 import torch
 
 from .actor_critic import copy_to_device
-from .alphazero_checkpoint import load_alphazero_checkpoint, move_optimizer_state
+from .alphazero_checkpoint import load_alphazero_checkpoint, move_optimizer_state, publish_final_checkpoint
 from .alphazero_recording import ReferenceWriter, append_json, read_json, sha256, source_identity, write_json
 from .alphazero_train import (AlphazeroLearner, LearnerConfig, _cpu_scalar_sums, _torch_batch, alphazero_loss_sums,
                              draw_training_batch, label_statistics, metric_ratios, run_training_round)
@@ -361,6 +360,7 @@ def run(config, output, *, prepare_only=False, max_steps_this_session=None,
         if early_stopping_increases is not None and evaluation_steps is None:
             raise ValueError("early stopping requires scheduled full-validation checkpoints")
         stop_state = None
+        scheduled_checkpoint_sha256: dict[int, str] = {}
         dataset_digest = read_json(output / "dataset.json")["digest"]
         torch.set_num_threads(1)
         prefetch = None
@@ -439,6 +439,8 @@ def run(config, output, *, prepare_only=False, max_steps_this_session=None,
                 curve.append(point)
                 append_json(curve_path, point)
                 print(f"验证 step={step}/{plan['steps_target']} KL={metrics['policy_kl']:.6f} MSE={metrics['value_loss']:.6f}", flush=True)
+            if evaluation_steps is not None and step in evaluation_steps:
+                scheduled_checkpoint_sha256.setdefault(step, sha256(checkpoint))
             full_path = output / "full_validation" / f"step-{step:09d}.json"
             if evaluation_steps is not None and step in evaluation_steps and not full_path.exists():
                 tick = time.perf_counter()
@@ -453,7 +455,11 @@ def run(config, output, *, prepare_only=False, max_steps_this_session=None,
                     if scheduled > step:
                         break
                     row = read_json(output / "full_validation" / f"step-{scheduled:09d}.json")
-                    if (row["checkpoint_sha256"] != sha256(checkpoints / f"step-{scheduled:09d}.pt")
+                    expected_sha256 = scheduled_checkpoint_sha256.get(scheduled)
+                    if expected_sha256 is None:
+                        expected_sha256 = sha256(checkpoints / f"step-{scheduled:09d}.pt")
+                        scheduled_checkpoint_sha256[scheduled] = expected_sha256
+                    if (row["checkpoint_sha256"] != expected_sha256
                             or row["dataset_digest"] != dataset_digest):
                         raise ValueError("early-stopping validation identity differs")
                     points.append({"step": scheduled, "objective": row["metrics"]["policy_kl"] + row["metrics"]["value_loss"]})
@@ -505,7 +511,7 @@ def run(config, output, *, prepare_only=False, max_steps_this_session=None,
         stopped_early = stop_state is not None and stop_state["triggered"]
         completed = learner.round_train_step == plan["steps_target"] or stopped_early
         if completed:
-            shutil.copyfile(checkpoints / f"step-{learner.round_train_step:09d}.pt", checkpoints / "final.pt")
+            publish_final_checkpoint(checkpoints / f"step-{learner.round_train_step:09d}.pt")
             if not (output / "full_validation.json").exists():
                 full_path = output / "full_validation" / f"step-{learner.round_train_step:09d}.json"
                 metrics = (read_json(full_path)["metrics"] if full_path.exists()

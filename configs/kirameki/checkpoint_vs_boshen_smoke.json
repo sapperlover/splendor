@@ -1,0 +1,28 @@
+{
+  "policy_a": {
+    "name": "r36_final_greedy",
+    "kind": "greedy_checkpoint",
+    "checkpoint": "runtime/kirameki_256x4_r36_s1024n4_fpu_20261208/checkpoints/final.pt"
+  },
+  "policy_b": {
+    "name": "宝神_low16",
+    "kind": "kirameki",
+    "kirameki": {
+      "engine_dir": "runtime/kirameki_engine_20261208",
+      "level_id": "bga1000-v5",
+      "backend": "wasm_cpu",
+      "ponder_mode": "disabled",
+      "tuning": {"bga1000-v5": {"simulations": 16}}
+    }
+  },
+  "pairs": 1,
+  "seed_start": 12345,
+  "workers": 1,
+  "device": "cpu",
+  "max_completed_turns": 400,
+  "progress_every": 1,
+  "summary_every": 1,
+  "metadata": {
+    "purpose": "short real-engine smoke; not a strength measurement"
+  }
+}

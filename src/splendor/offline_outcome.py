@@ -23,8 +23,8 @@ import numpy as np
 import torch
 
 from .actor_critic import build_actor_critic, copy_to_device
-from .alphazero_checkpoint import load_alphazero_checkpoint
-from .alphazero_recording import append_json, read_json, sha256, source_identity, write_json
+from .alphazero_checkpoint import load_alphazero_checkpoint, publish_final_checkpoint
+from .alphazero_recording import append_json, fsync_directory, read_json, sha256, source_identity, write_json
 from .alphazero_train import (_cpu_scalar_sums, _torch_batch, alphazero_loss_sums,
                               label_statistics, metric_ratios, run_training_round)
 from .compact_game_cache import CompactGameCache
@@ -402,19 +402,16 @@ def lambda_targets(config, output, teacher_identity, training_index):
     return np.load(folder/'targets.npy',mmap_mode='r'), offsets
 
 
-def _complete_training(output, plan, checkpoint, wall_started, training_sessions, *, recovered):
+def _complete_training(output, plan, checkpoint, wall_started, training_sessions, *, recovered,
+                       dataset_digest):
     """Publish the terminal checkpoint only after its full validation is committed."""
     step=plan['steps_target']
     row=read_json(output/'full_validation'/f'step-{step:09d}.json')
     if (row['step']!=step or row['checkpoint_sha256']!=sha256(checkpoint)
-            or row['dataset_digest']!=read_json(output/'dataset.json')['digest']
+            or row['dataset_digest']!=dataset_digest
             or row['metrics']['positions']!=plan['splits']['validation']['positions']):
         raise ValueError('Terminal validation checkpoint/data identity changed')
-    final=output/'checkpoints/final.pt'
-    temporary=final.with_suffix('.pt.tmp')
-    shutil.copyfile(checkpoint,temporary)
-    with temporary.open('rb') as handle:os.fsync(handle.fileno())
-    temporary.replace(final)
+    publish_final_checkpoint(checkpoint)
     write_json(output/'progress.json',dict(status='complete',step=step,steps_target=step,
         training_sessions=training_sessions,finalization_recovered=recovered,
         elapsed_seconds_this_session_including_cache_targets_validation=time.perf_counter()-wall_started))
@@ -431,6 +428,7 @@ def run(config, output, *, prepare_only=False, generate_targets_only=False, max_
     with (output/'.lock').open('a') as lock, ExitStack() as cleanup:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         index,pool,identity,_,plan=prepare_inputs(config,output)
+        dataset_digest = read_json(output/'dataset.json')['digest']
         if prepare_only:return plan
         step_limit = plan['steps_target'] if stop_at_step is None else stop_at_step
         if type(step_limit) is not int or not 1 <= step_limit <= plan['steps_target']:
@@ -440,6 +438,9 @@ def run(config, output, *, prepare_only=False, generate_targets_only=False, max_
         wall_started=time.perf_counter()
         archived = config.outcome_lambda_source == 'archive_search'
         checkpoints=output/'checkpoints'
+        if checkpoints.is_dir():
+            for temporary in checkpoints.glob('*.tmp'):
+                temporary.unlink(missing_ok=True)
         terminal_checkpoint=checkpoints/f'step-{plan["steps_target"]:09d}.pt'
         saved = sorted(checkpoints.glob('step-*.pt'))
         latest = saved[-1] if saved else checkpoints/'initial.pt'
@@ -457,14 +458,19 @@ def run(config, output, *, prepare_only=False, generate_targets_only=False, max_
             torch.set_num_threads(1)
             lambda_targets(config, output, teacher, index)
             return dict(status='fixed_targets_ready', teacher=teacher)
+        checkpoints.mkdir(exist_ok=True)
         progress_path = output/'progress.json'
-        if progress_path.exists() and read_json(progress_path)['status']=='complete':
-            final = output/'checkpoints/final.pt'
+        progress = read_json(progress_path) if progress_path.exists() else {}
+        if progress.get('status') == 'complete':
+            final = checkpoints/'final.pt'
             recorded = read_json(output/'full_validation'/f'step-{plan["steps_target"]:09d}.json')
-            if (sha256(final)!=recorded['checkpoint_sha256'] or
-                    recorded['dataset_digest']!=read_json(output/'dataset.json')['digest']):
+            if recorded['dataset_digest'] != dataset_digest:
                 raise ValueError('Completed output checkpoint/data identity changed')
-            return dict(status='complete',step=plan['steps_target'])
+            if final.is_file() and sha256(final) == recorded['checkpoint_sha256']:
+                fsync_directory(checkpoints)
+                return dict(status='complete',step=plan['steps_target'])
+            if not ending:
+                raise ValueError('Completed output checkpoint/data identity changed')
         if ending and (output/'full_validation'/f'step-{plan["steps_target"]:09d}.json').exists():
             # No optimizer steps remain. Verify on CPU without rebuilding the
             # training pool, labels, model or optimizer just to finish publishing.
@@ -476,7 +482,9 @@ def run(config, output, *, prepare_only=False, generate_targets_only=False, max_
                     or payload.round_index!=0 or payload.replay_identity.get('digest')!=identity.get('digest')
                     or saved_config!=requested_config):
                 raise ValueError('Terminal checkpoint progress/configuration identity changed')
-            return _complete_training(output,plan,terminal_checkpoint,wall_started,[],recovered=True)
+            return _complete_training(output,plan,terminal_checkpoint,wall_started,
+                                      progress.get('training_sessions', []),recovered=True,
+                                      dataset_digest=dataset_digest)
         torch.set_num_threads(1)
         needs_updates = not ending and latest.name != f'step-{step_limit:09d}.pt'
         if needs_updates and config.compile_training and config.learner.device == 'cuda':
@@ -533,7 +541,7 @@ def run(config, output, *, prepare_only=False, generate_targets_only=False, max_
             if (step==0 or step in eval_steps) and not destination.exists():
                 metrics=evaluate(current,validation_index)
                 row=dict(step=step,checkpoint=str(path),checkpoint_sha256=sha256(path),
-                    dataset_digest=read_json(output/'dataset.json')['digest'],metrics=metrics)
+                    dataset_digest=dataset_digest,metrics=metrics)
                 write_json(destination,row);append_json(curve,row)
                 print(f'完整留出 step={step} KL={metrics["policy_kl"]:.6f} MSE={metrics["value_loss"]:.6f}',flush=True)
             elif destination.exists() and (step==0 or step in eval_steps):
@@ -544,7 +552,8 @@ def run(config, output, *, prepare_only=False, generate_targets_only=False, max_
             raise ValueError('Latest checkpoint exceeds the requested absolute training limit')
         validate(learner,latest)
         if learner.round_train_step==plan['steps_target']:
-            return _complete_training(output,plan,latest,wall_started,[],recovered=True)
+            return _complete_training(output,plan,latest,wall_started,[],recovered=True,
+                                      dataset_digest=dataset_digest)
         if learner.round_train_step == step_limit:
             return dict(status='incomplete', step=step_limit)
         writer=HybridReferenceWriter(output/'references',session,{'policy':identity,'value':identity},
@@ -572,7 +581,8 @@ def run(config, output, *, prepare_only=False, generate_targets_only=False, max_
             summaries[0].update(profile)
         complete=learner.round_train_step==plan['steps_target']
         if complete:
-            return _complete_training(output,plan,terminal_checkpoint,wall_started,summaries,recovered=False) | profile
+            return _complete_training(output,plan,terminal_checkpoint,wall_started,summaries,
+                                      recovered=False,dataset_digest=dataset_digest) | profile
         write_json(output/'progress.json',dict(status='incomplete',
             step=learner.round_train_step,steps_target=plan['steps_target'],training_sessions=summaries,
             elapsed_seconds_this_session_including_cache_targets_validation=time.perf_counter()-wall_started))

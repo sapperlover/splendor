@@ -13,7 +13,7 @@ from .alphazero_recording import ReferenceWriter, read_json, sha256, write_json
 from .alphazero_replay import PositionPool
 from .alphazero_train import AlphazeroLearner, LearnerConfig, run_training_round
 from .compact_game_cache import CompactGameCache
-from .evaluation import FixedEvaluationConfig, run_fixed_evaluation
+from .evaluation import FixedEvaluationConfig, read_completed_fixed_summary, run_fixed_evaluation
 from .hybrid_train import (HybridConfig, _identity, _release_inference_memory,
                            frozen_offline_dataset, prepare_initialization, run_hybrid)
 from .offline_train import _copy_checkpoint, _digest, make_index
@@ -109,7 +109,7 @@ def check(plan, config):
         "teacher_update": "every completed training round, unconditional on metrics/scores"}
 
 
-def panel(template, checkpoint, opponent, output, *, opponent_name="P4V4"):
+def _panel_config(template, checkpoint, opponent, output, opponent_name):
     raw = json.loads(json.dumps(template))
     raw["policy_a"]["checkpoint"] = str(Path(checkpoint).resolve())
     raw["policy_b"]["checkpoint"] = str(Path(opponent).resolve())
@@ -135,11 +135,29 @@ def panel(template, checkpoint, opponent, output, *, opponent_name="P4V4"):
         config = frozen
     else:
         write_json(config_path, raw)
+    return config
+
+
+def _run_panel(config, output, *, record_completion=False):
     result = run_fixed_evaluation(config, output,
-        resume=output.exists() or Path(str(output) + ".games").exists(), require_scored_pairs=True)
+        resume=output.exists() or Path(str(output) + ".games").exists(), require_scored_pairs=True,
+        record_completion=record_completion)
     if not result.summary["passed"]:
         raise RuntimeError(f"evaluation engineering failure: {output}")
     return result
+
+
+def panel(template, checkpoint, opponent, output, *, opponent_name="P4V4"):
+    config = _panel_config(template, checkpoint, opponent, output, opponent_name)
+    return _run_panel(config, output)
+
+
+def panel_summary(template, checkpoint, opponent, output, *, opponent_name="P4V4"):
+    config = _panel_config(template, checkpoint, opponent, output, opponent_name)
+    summary = read_completed_fixed_summary(config, output)
+    if summary is not None:
+        return summary
+    return _run_panel(config, output, record_completion=True).summary
 
 
 def offline_control(plan, config):

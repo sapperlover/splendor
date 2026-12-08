@@ -37,7 +37,7 @@ LOBBY_JS = r'''({level,start=false}) => {
   /ELO/i.test(e.closest('label')?.textContent||e.parentElement?.textContent||''));
  const opponent=[...document.querySelectorAll('select')].find(e=>[...e.options].some(o=>o.value===level));
  const seat=[...document.querySelectorAll('select')].find(e=>[...e.options].some(o=>o.value==='random'));
- const button=[...document.querySelectorAll('button')].find(e=>/^(Start game|対局開始)$/.test(e.textContent.trim()));
+ const button=[...document.querySelectorAll('button')].find(e=>/^(Start game|対局開始|开始对局)$/.test(e.textContent.trim()));
  if(!ranked||!opponent||!seat||!button)return {ready:false,message:'等待菜单中的非排位／对手设置和开始按钮'};
  if(ranked.checked)return {ready:false,message:'请先取消Ranked game／ELO排位'};
  if(opponent.value!==level)return {ready:false,message:'请先选择指定对手：'+level};
@@ -306,7 +306,7 @@ async def watch_autoplay(args,advisor,*,browser=None,on_game_finished=None):
                         if getattr(args,'clock','keep')=='unlimited':
                             await page.locator('select:has(option[value="unlimited"])').select_option('unlimited')
                         if recorder is not None:
-                            await page.get_by_role('checkbox',name=re.compile(r'^(Show the win-rate bar|勝率バーを表示する)$')).check()
+                            await page.get_by_role('checkbox',name=re.compile(r'^(Show the win-rate bar|勝率バーを表示する|显示胜率条)$')).check()
                         await page.locator('select:has(option[value="random"])').select_option('random')
                         await page.wait_for_function('cfg=>{const s=('+LOBBY_JS+")(cfg);return s.human_seat==='random'&&s.rendered_human_seat==='random';}",
                                                      arg={'level':args.opponent_level},timeout=5000)
@@ -335,7 +335,7 @@ async def watch_autoplay(args,advisor,*,browser=None,on_game_finished=None):
                         if args.games and len(finished)>=args.games:return
                         await asyncio.sleep(args.restart_delay)
                         # The site's Menu preserves the selected opponent/clock in its URL.
-                        await page.get_by_role('button',name=re.compile(r'^(Menu|メニューへ)$')).click(timeout=5000)
+                        await page.get_by_role('button',name=re.compile(r'^(Menu|メニューへ|菜单)$')).click(timeout=5000)
                         await page.wait_for_url(re.compile(r'https://kirameki-lab\.com/play(?:\?.*)?$'),timeout=10000)
                         previous=None;current_game=None;notice=None
                         continue

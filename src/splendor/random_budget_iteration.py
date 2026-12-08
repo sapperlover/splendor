@@ -9,6 +9,7 @@ import os
 import time
 import uuid
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -16,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .alphazero_checkpoint import load_alphazero_checkpoint
+from .alphazero_checkpoint import load_alphazero_checkpoint, publish_final_checkpoint
 from .alphazero_loop import LoopSeeds, SelfPlaySection
 from .alphazero_recording import read_json, sha256, source_identity, write_json
 from .alphazero_replay import PositionPool, ReplayRun, build_replay_index
@@ -28,7 +29,7 @@ from .six_round_holdout import HoldoutSchedule, check_settings
 from .hybrid_train import HybridReferenceWriter, _release_inference_memory
 from .offline_train import _digest, make_index
 from .online_lambda import prepare_round_targets
-from .pool_iteration import panel
+from .pool_iteration import panel_summary
 from .rng import DeterministicRng
 from .selfplay import derive_seed
 from .selfplay_data import VerifiedCollection, archive_stamp
@@ -70,6 +71,7 @@ class Config:
     greedy_evaluation: dict | None = None
     search_evaluation: dict | None = None
     evaluation_anchor: dict | None = None
+    greedy_evaluation_every_rounds: int = 1
     search_evaluation_every_rounds: int = 1
     continuation_state: dict | None = None
     fixed_holdout: dict | None = None
@@ -108,7 +110,7 @@ class Config:
                 raise ValueError("online λ requires scalar value without continuation auxiliary")
         for name in ("new_games_per_round", "replay_max_games",
                      "updates_per_round", "cache_bytes", "validation_positions",
-                     "search_evaluation_every_rounds", "validation_workers"):
+                     "greedy_evaluation_every_rounds", "search_evaluation_every_rounds", "validation_workers"):
             if type(getattr(self, name)) is not int or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be a positive integer")
         if type(self.retained_cache_bytes) is not int or not 0 <= self.retained_cache_bytes <= self.cache_bytes:
@@ -172,6 +174,8 @@ class Config:
             raw.pop("loader_workers")
         if self.validation_workers == 1:
             raw.pop("validation_workers")
+        if self.greedy_evaluation_every_rounds == 1:
+            raw.pop("greedy_evaluation_every_rounds")
         return raw
 
 
@@ -300,30 +304,46 @@ def retain_games(previous, incoming, original_keys, config, data_round):
     return active, sorted(removed, key=_key)
 
 
+def _eligible_policy_indices(game, fraction, seed):
+    with np.load(game.path, allow_pickle=False) as archive:
+        indices = np.flatnonzero(archive["policy_weight"] > 0).astype(np.int32)
+        if "low_budget" in archive.files and np.any(archive["low_budget"][indices]):
+            raise ValueError("policy candidates include low-budget steps")
+    if len(indices) != game.policy_samples:
+        raise ValueError("eligible policy count differs from archive metadata")
+    if fraction < 1:
+        # Fixed per-game shuffle: no re-draw when games survive into another round.
+        chosen = indices.tolist()
+        DeterministicRng(derive_seed(seed, game.round_index, game.game_id, "historical_policy_subset")).shuffle(chosen)
+        indices = np.asarray(sorted(chosen[:int(len(chosen) * fraction)]), dtype=np.int32)
+    return indices
+
+
 class PolicyPool(PositionPool):
     """Uniform positive-weight decisions, optionally a fixed historical subset."""
     def __init__(self, games, cache, *, fraction=1.0, seed=0, eligibility_cache=None):
         self.label = "eligible-policy"
         self._games, self._cache = tuple(games), cache
-        rows = []
-        for game in games:
+        rows: list[np.ndarray | None] = [None] * len(self._games)
+        pending = []
+        for index, game in enumerate(self._games):
             key = (str(game.path), fraction, seed)
             indices = eligibility_cache.get(key) if eligibility_cache is not None else None
             if indices is None:
-                with np.load(game.path, allow_pickle=False) as archive:
-                    indices = np.flatnonzero(archive["policy_weight"] > 0).astype(np.int32)
-                    if "low_budget" in archive.files and np.any(archive["low_budget"][indices]):
-                        raise ValueError("policy candidates include low-budget steps")
-                if len(indices) != game.policy_samples:
-                    raise ValueError("eligible policy count differs from archive metadata")
-                if fraction < 1:
-                    # Fixed per-game shuffle: no re-draw when games survive into another round.
-                    chosen = indices.tolist()
-                    DeterministicRng(derive_seed(seed, game.round_index, game.game_id, "historical_policy_subset")).shuffle(chosen)
-                    indices = np.asarray(sorted(chosen[:int(len(chosen) * fraction)]), dtype=np.int32)
-                if eligibility_cache is not None:
-                    eligibility_cache[key] = indices
-            rows.append(indices)
+                pending.append((index, game))
+            else:
+                rows[index] = indices
+        if pending:
+            workers = min(32, len(pending))
+            chunk_size = 256
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="policy-eligibility") as pool:
+                for start in range(0, len(pending), chunk_size):
+                    chunk = pending[start:start + chunk_size]
+                    loaded = pool.map(lambda item: _eligible_policy_indices(item[1], fraction, seed), chunk)
+                    for (index, game), indices in zip(chunk, loaded):
+                        rows[index] = indices
+                        if eligibility_cache is not None:
+                            eligibility_cache[(str(game.path), fraction, seed)] = indices
         self._ends = np.cumsum([len(row) for row in rows], dtype=np.int64)
         self._indices = np.concatenate(rows) if rows else np.zeros(0, dtype=np.int32)
         self._size = len(self._indices)
@@ -397,6 +417,22 @@ def start_learner(teacher, config, identity, data_round, learner_type):
 
 def _emit(event, **kwargs):
     print(json.dumps({"event": event, **kwargs}, ensure_ascii=False), flush=True)
+
+
+def _collection_progress_callback(iteration: int):
+    last_done = None
+    last_emit_at = 0.0
+
+    def emit(done: int, total: int) -> None:
+        nonlocal last_done, last_emit_at
+        now = time.monotonic()
+        if (last_done is None or done == total or done - last_done >= 100
+                or now - last_emit_at >= 2.0):
+            _emit("collect_progress", iteration=iteration, completed=done, total=total)
+            last_done = done
+            last_emit_at = now
+
+    return emit
 
 
 def _trim_cpu_heap():
@@ -564,6 +600,362 @@ def _run(config, output, original, preflight, rounds, budget, config_path, round
             retained_arena[0] = None
 
 
+def _freeze_json(path, value, mismatch):
+    if path.exists():
+        if read_json(path) != value:
+            raise ValueError(mismatch)
+    else:
+        write_json(path, value)
+
+
+def _collect_round(config, stage, teacher, r, data_round):
+    if sha256(Path(teacher["path"])) != teacher["sha256"]:
+        raise ValueError("collection teacher changed")
+    raw = collection_request(config, teacher, r)
+    collection_config = _collection_config(raw, stage)
+    root = stage / "selfplay"
+    manifest_path = root / "manifest.json"
+    index_path = stage / "collection_index.json"
+    seal = stage / "collection_complete.json"
+    if seal.exists():
+        saved = read_json(seal)
+        if (saved["manifest_sha256"] != sha256(manifest_path)
+                or saved["index_sha256"] != sha256(index_path)):
+            raise ValueError(f"completed collection manifest or index changed: {stage}")
+        saved_index = read_json(index_path)
+        records = saved_index["games"]
+        if len(records) != config.new_games_per_round:
+            raise ValueError(f"completed collection index has the wrong game count: {stage}")
+        try:
+            current_stamps = [archive_stamp(Path(game["path"]).stat()) for game in records]
+        except FileNotFoundError:
+            current_stamps = []
+        if saved["archive_stamps_digest"] == _digest(current_stamps):
+            _emit("collection_reused", iteration=r+1, games=len(records))
+            stamps = {_key(game): {"size": game["size"], "mtime_ns": game["mtime_ns"]} for game in records}
+            index = make_index(saved_index, config.cache_bytes)
+            return [game.to_dict() | stamps[game.key] for game in index.games]
+    _emit("collect_start", iteration=r+1, games=config.new_games_per_round,
+          execution={name: getattr(collection_config.execution, name) for name in COLLECTION_TUNING_FIELDS})
+    devices = list(range(torch.cuda.device_count())) if config.learner.device == "cuda" else []
+    verified = VerifiedCollection()
+    with torch.random.fork_rng(devices=devices):
+        try:
+            collection = generate(collection_config, root, resume=manifest_path.exists(),
+                validation_workers=config.validation_workers, verified=verified, retry_turn_limits=True,
+                progress_callback=_collection_progress_callback(r + 1))
+        finally:
+            _release_inference_memory()
+    if collection["completed_games"] != config.new_games_per_round or collection["missing_games"]:
+        raise ValueError("collection is incomplete")
+    index_started = time.perf_counter()
+    incoming = build_replay_index([ReplayRun(data_round, raw["run_id"], root)],
+        max_games=config.new_games_per_round, state_path=index_path,
+        validation_workers=config.validation_workers, verified=verified)
+    index_seconds = time.perf_counter() - index_started
+    if len(incoming.games) != config.new_games_per_round:
+        raise ValueError("collection index is incomplete")
+    records = []
+    stamps = []
+    for game in incoming.games:
+        stamp = archive_stamp(game.path.stat())
+        evidence = verified.archives.get(game.path)
+        if evidence is not None and stamp != evidence.stamp:
+            raise ValueError(f"collection archive changed after validation: {game.path}")
+        stamps.append(stamp)
+        records.append(game.to_dict() | {"size": stamp.size, "mtime_ns": stamp.mtime_ns})
+    write_json(seal, {
+        "manifest_sha256": sha256(manifest_path), "index_sha256": sha256(index_path),
+        "archive_stamps_digest": _digest(stamps),
+    })
+    _emit("collection_validated", iteration=r+1, games=len(incoming.games),
+          validation_seconds=collection.get("validation_seconds"),
+          validation_workers=config.validation_workers,
+          turn_limit_retries=collection.get("turn_limit_retries", 0),
+          turn_limit_recovered_games=collection.get("turn_limit_recovered_games", 0),
+          index_seconds=index_seconds)
+    return records
+
+
+def _training_replay_identity(snapshot, auxiliary, target_manifest):
+    identity = {"protocol": PROTOCOL, "digest": snapshot["digest"]}
+    if auxiliary is not None:
+        identity.update(continuation_auxiliary=continuation_config_identity(auxiliary),
+            digest=_digest({"snapshot": snapshot["digest"], "continuation_auxiliary": continuation_config_identity(auxiliary)}))
+    if target_manifest is not None:
+        target_digest = _digest(target_manifest)
+        identity.update(outcome_targets_digest=target_digest,
+            digest=_digest({"snapshot": snapshot["digest"], "outcome_targets": target_digest}))
+    return identity
+
+
+def _training_artifacts(stage, config):
+    paths = {"checkpoint": stage / "checkpoints/final.pt", "snapshot": stage / "replay_snapshot.json"}
+    if config.outcome_lambda is not None:
+        paths["lambda_targets"] = stage / "lambda_targets.json"
+    return {name: {"path": str(path), "sha256": sha256(path)} for name, path in paths.items()}
+
+
+def _seal_training(stage, config, teacher):
+    artifacts = _training_artifacts(stage, config)
+    write_json(stage / "training_complete.json",
+               {"teacher": teacher, "step": config.updates_per_round, "artifacts": artifacts})
+    return artifacts
+
+
+def _resume_completed_training(stage, config, teacher, data_round, auxiliary):
+    seal = stage / "training_complete.json"
+    if seal.exists():
+        saved = read_json(seal)
+        if (saved["teacher"] != teacher or saved["step"] != config.updates_per_round
+                or saved["artifacts"] != _training_artifacts(stage, config)):
+            raise ValueError(f"completed training artifacts changed: {stage}")
+        return saved["artifacts"]
+    final = stage / "checkpoints/final.pt"
+    step_checkpoint = final.with_name(f"step-{config.updates_per_round:09d}.pt")
+    training_path = stage / "training.json"
+    has_final = final.is_file()
+    if not has_final and not (training_path.is_file() and step_checkpoint.is_file()):
+        return None
+    # Older drivers and a stop during final publication can leave no completion record.
+    training = read_json(training_path)
+    if not has_final and training["steps_completed"] != config.updates_per_round:
+        return None
+    snapshot = read_json(stage / "replay_snapshot.json")
+    digest = _digest({key: value for key, value in snapshot.items() if key != "digest"})
+    target_manifest = (read_json(stage / "lambda_targets.json") if config.outcome_lambda is not None else None)
+    payload = load_alphazero_checkpoint(final if has_final else step_checkpoint)
+    identity = _training_replay_identity(snapshot, auxiliary, target_manifest)
+    if (training["steps_completed"] != config.updates_per_round
+            or payload.round_train_step != config.updates_per_round
+            or payload.round_steps_target != config.updates_per_round
+            or payload.round_index != data_round+1
+            or snapshot["digest"] != digest or snapshot["teacher"] != teacher
+            or payload.parent_checkpoint != teacher or payload.replay_identity != identity):
+        raise ValueError(f"checkpoint does not match the completed training stage: {stage}")
+    if not has_final:
+        publish_final_checkpoint(step_checkpoint)
+    return _seal_training(stage, config, teacher)
+
+
+def _train_round(config, output, stage, teacher, r, data_round, original, original_keys,
+                 eligibility_cache, auxiliary, learner_type, cache, retained_arena,
+                 holdout_schedule, fixed_holdout, completed_rounds, budget, session):
+    new_records = _collect_round(config, stage, teacher, r, data_round)
+    previous = original
+    if r:
+        prior = completed_rounds[-1]["snapshot"]
+        if sha256(Path(prior["path"])) != prior["sha256"]:
+            raise ValueError("previous replay snapshot changed")
+        previous = read_json(Path(prior["path"]))["games"]
+    active, removed = retain_games(previous, new_records, original_keys, config, data_round)
+    if fixed_holdout is not None:
+        check_disjoint(fixed_holdout.manifest, active)
+    for game in active:
+        stat = Path(game["path"]).stat()
+        if (stat.st_size, stat.st_mtime_ns) != (game["size"], game["mtime_ns"]):
+            raise ValueError(f"active replay archive changed: {game['path']}")
+    index = make_index({"games": active}, config.cache_bytes)
+    index.cache = cache
+    cache.retain(g.key for g in index.games)
+    active_paths = {str(g.path) for g in index.games}
+    for key in tuple(eligibility_cache):
+        if key[0] not in active_paths:
+            del eligibility_cache[key]
+    train_games = index.split_games("train")
+    old = [g for g in train_games if g.key in original_keys]
+    new = [g for g in train_games if g.key not in original_keys]
+    old_policy = PolicyPool(old, cache, fraction=config.historical_policy_fraction,
+        seed=config.historical_policy_seed, eligibility_cache=eligibility_cache)
+    new_policy = PolicyPool(new, cache, eligibility_cache=eligibility_cache)
+    value = PositionPool(train_games, cache, "value-all-budgets")
+    new_games = sum(_key(g) not in original_keys for g in active)
+    snapshot = {"games": active, "evicted_games": removed, "teacher": teacher,
+        "historical_games": len(active)-new_games, "new_games": new_games,
+        "policy_new_fraction": new_games/len(active),
+        "policy_positions": {"historical": len(old_policy), "new": len(new_policy)},
+        "policy_subsets": {"historical": old_policy.subset_digest, "new": new_policy.subset_digest},
+        "value_positions": len(value)}
+    snapshot["digest"] = _digest(snapshot)
+    snapshot_path = stage / "replay_snapshot.json"
+    _freeze_json(snapshot_path, snapshot, "active pool/subset changed on resume")
+    _emit("pool_ready", iteration=r+1, historical_games=snapshot["historical_games"],
+          new_games=new_games, policy_new_fraction=snapshot["policy_new_fraction"],
+          policy_positions=snapshot["policy_positions"], value_positions=len(value))
+    target_manifest = None
+    if config.outcome_lambda is not None:
+        target_path = stage / "lambda_targets.json"
+        previous_sources = {}
+        previous_targets = completed_rounds[-1].get("lambda_targets") if r else None
+        if previous_targets is not None:
+            previous_path = Path(previous_targets["path"])
+            if previous_path.parent.parent == stage.parent:
+                if sha256(previous_path) != previous_targets["sha256"]:
+                    raise ValueError("Previous round λ manifest changed")
+                previous_sources = {row["path"]: row["sha256"] for row in read_json(previous_path)["sources"]}
+        archive_targets, target_manifest = prepare_round_targets(output / "lambda_targets", target_path,
+            snapshot, lam=config.outcome_lambda, collection_round=data_round,
+            previous_sources=previous_sources, workers=config.validation_workers)
+        _emit("lambda_targets_ready", iteration=r+1, positions=target_manifest["positions"],
+              eligible_positions=target_manifest["eligible_positions"],
+              target_coverage=target_manifest["target_coverage"])
+    identity = _training_replay_identity(snapshot, auxiliary, target_manifest)
+    checkpoints = stage / "checkpoints"
+    saved = sorted(checkpoints.glob("step-*.pt"))
+    if saved or (checkpoints / "initial.pt").exists():
+        learner = learner_type.resume(saved[-1] if saved else checkpoints / "initial.pt", config.learner,
+            replay_identity=identity, round_index=data_round+1, round_steps_target=config.updates_per_round)
+    else:
+        learner = start_learner(teacher, config, identity, data_round, learner_type)
+        learner.save(checkpoints / "initial.pt")
+    if config.outcome_lambda is not None:
+        learner.outcome_targets, learner.outcome_offsets, learner.outcome_target_mask = archive_targets
+        learner.outcome_target_source = "archive_search"
+        del archive_targets
+    validation = PositionPool(index.split_games("validation"), cache, "validation")
+    validation_rng = DeterministicRng(derive_seed(config.validation_seed, data_round, 0, "validation_subset"))
+    validation_draws = [validation.sample(validation_rng) for _ in range(min(config.validation_positions, len(validation)))]
+    validation_samples = [sample for sample, _ in validation_draws]
+    references = [ref.to_dict() for _, ref in validation_draws]
+    _freeze_json(stage / "validation_references.json", {"references": references, "digest": _digest(references)},
+                 "validation references changed on resume")
+    def observe(current, checkpoint):
+        if fixed_holdout is not None:
+            fixed_holdout.observe(current.model, checkpoint, r+1, current.round_train_step)
+        path = stage / "validation" / f"step-{current.round_train_step:09d}.json"
+        if path.exists():
+            if read_json(path)["checkpoint_sha256"] != sha256(checkpoint):
+                raise ValueError("validation checkpoint changed")
+            return
+        write_json(path, {"step": current.round_train_step, "checkpoint_sha256": sha256(checkpoint),
+            "metrics": current.evaluate_samples(validation_samples), "snapshot_digest": snapshot["digest"],
+            "validation_references_digest": _digest(references),
+            "scope": "fixed pooled validation positions; policy metrics use positive archive weights, value uses all"})
+    if learner.round_train_step == 0:
+        observe(learner, checkpoints / "initial.pt")
+    elif fixed_holdout is not None:
+        # Recover diagnostic nodes saved before a session was interrupted.
+        holdout_schedule.backfill([{"iteration": r+1,
+            "snapshot": {"path": str(snapshot_path), "sha256": sha256(snapshot_path)}}],
+            [s for s in config.validation_steps if s <= learner.round_train_step])
+    if learner.round_train_step == config.updates_per_round:
+        observe(learner, checkpoints / f"step-{learner.round_train_step:09d}.pt")
+    remaining_steps = config.updates_per_round - learner.round_train_step
+    if budget is not None:
+        remaining_steps = min(remaining_steps, budget)
+    prefetch = None
+    prefetch_info = None
+    writer = None
+    before = learner.round_train_step
+    prefetch_released_games = prefetch_released_bytes = 0
+    training_ok = False
+    try:
+        if config.training_workers and remaining_steps > 0:
+            from .training_prefetch import SharedReadonlyPrefetch
+            write_json(stage / "prefetch_progress.json", {
+                "status": "warming", "workers": config.training_workers,
+                "games": len(train_games)})
+            prefetch_step = learner.round_train_step
+
+            def draw_prefetch_batch(rng):
+                nonlocal prefetch_step
+                prefetch_step += 1
+                return draw_batch(
+                    old_policy, new_policy, value, rng, config.learner.batch_size,
+                    prefetch_step, new_games, len(active), original_keys)
+
+            previous_arena, retained_arena[0] = retained_arena[0], None
+            loader_workers = (
+                config.loader_workers
+                if config.loader_workers is not None
+                else (max(config.training_workers, config.validation_workers)
+                      if len(train_games) >= 1000 else config.training_workers)
+            )
+            prefetch = SharedReadonlyPrefetch(
+                index,
+                draw_prefetch_batch,
+                config.training_workers,
+                progress=lambda row: _emit("prefetch_load", iteration=r+1, **row),
+                reuse_cached=True,
+                retained_arena=previous_arena,
+                loader_workers=loader_workers)
+            prefetch_info = {
+                "workers": config.training_workers,
+                "loader_worker_pids": list(prefetch.loader_worker_pids),
+                "train_worker_pids": list(prefetch.train_worker_pids),
+                "loaded_games": len(prefetch.specifications),
+                "reused_games": prefetch.reused_games,
+                "decoded_games": prefetch.decoded_games,
+                "payload_bytes": cache.bytes,
+                "arena_bytes": prefetch.used_bytes,
+                "warmup_seconds": prefetch.warmup_seconds,
+            }
+            write_json(stage / "prefetch_progress.json", {"status": "ready", **prefetch_info})
+        writer = HybridReferenceWriter(
+            stage / "usage", session, {"policy": identity, "value": identity},
+            (config.learner.batch_size, config.learner.batch_size), ("policy", "value"))
+        training = run_training_round(learner, steps_target=config.updates_per_round, current_pool=value,
+            history_pool=None, validation_samples=validation_samples, validation_games=len(validation.games),
+            checkpoint_dir=checkpoints, metrics_path=stage / "training_metrics.jsonl", reference_writer=writer,
+            batch_drawer=lambda rng: draw_batch(old_policy, new_policy, value, rng, config.learner.batch_size,
+                learner.round_train_step+1, new_games, len(active), original_keys),
+            joint_separate_batches=True, checkpoint_steps=config.validation_steps,
+            continuation_auxiliary=auxiliary,
+            encoder_grad_norm_every_steps=config.encoder_grad_norm_every_steps,
+            checkpoint_callback=lambda current, path: observe(current, path) if current.round_train_step in config.validation_steps else None,
+            max_steps_this_session=budget,
+            batch_prefetch=prefetch,
+            progress_callback=lambda row: _emit("train_progress", iteration=r+1, step=row["round_train_step"],
+                policy_loss=row["policy_loss"], value_loss=row["value_loss"]) if row["round_train_step"] % 50 == 0 else None)
+        training_ok = True
+    finally:
+        try:
+            if prefetch is not None:
+                before_games, before_bytes = cache.entries, cache.bytes
+                retain_bytes = (
+                    config.retained_cache_bytes
+                    if training_ok and learner.round_train_step >= config.updates_per_round
+                    else 0
+                )
+                retained_arena[0] = prefetch.close(retain_bytes=retain_bytes)
+                prefetch_released_games = before_games - cache.entries
+                prefetch_released_bytes = before_bytes - cache.bytes
+        finally:
+            if writer is not None:
+                writer.close()
+    training["training_workers"] = config.training_workers
+    if prefetch_info is not None:
+        training["prefetch"] = prefetch_info
+    write_json(stage / "training.json", training)
+    steps = learner.round_train_step - before
+    if learner.round_train_step < config.updates_per_round:
+        return None, steps
+    publish_final_checkpoint(checkpoints / f"step-{config.updates_per_round:09d}.pt")
+    artifacts = _seal_training(stage, config, teacher)
+    # Release sample views and bound the resident cache during evaluation and
+    # collection. The next replay snapshot prunes keys that leave the pool.
+    prior_cache_bytes = cache.bytes
+    retained_cache_bytes = config.retained_cache_bytes
+    released_games = cache.trim_to(retained_cache_bytes)
+    released_bytes = prior_cache_bytes - cache.bytes
+    if retained_arena[0] is not None and cache.entries == 0:
+        retained_arena[0].close()
+        retained_arena[0] = None
+    released_games += prefetch_released_games
+    released_bytes += prefetch_released_bytes
+    del learner, index, old_policy, new_policy, value, validation
+    del validation_draws, validation_samples, observe
+    _release_inference_memory()
+    heap_trimmed = _trim_cpu_heap()
+    _emit("training_cache_released", iteration=r+1, released_games=released_games,
+          released_bytes=released_bytes, cache_bytes=cache.bytes,
+          retained_arena_bytes=0 if retained_arena[0] is None else retained_arena[0].used_bytes,
+          retained_cache_limit_bytes=retained_cache_bytes,
+          configured_retained_cache_limit_bytes=config.retained_cache_bytes,
+          training_workers=config.training_workers, heap_trimmed=heap_trimmed)
+    return artifacts, steps
+
+
 def _run_rounds(
     config, output, original, state, state_path, revision, session,
     original_keys, eligibility_cache, auxiliary, learner_type, cache,
@@ -590,270 +982,34 @@ def _run_rounds(
         data_round = config.last_round + r
         stage = output / "rounds" / f"round-{r:03d}"
         teacher = state["latest_checkpoint"]
-        if sha256(Path(teacher["path"])) != teacher["sha256"]:
-            raise ValueError("collection teacher changed")
-        raw = collection_request(config, teacher, r)
-        collection_config = _collection_config(raw, stage)
-        _emit("collect_start", iteration=r+1, games=config.new_games_per_round,
-              execution={name: getattr(collection_config.execution, name) for name in COLLECTION_TUNING_FIELDS})
-        devices = list(range(torch.cuda.device_count())) if config.learner.device == "cuda" else []
-        verified = VerifiedCollection()
-        with torch.random.fork_rng(devices=devices):
-            try:
-                collection = generate(collection_config, stage / "selfplay",
-                    resume=(stage / "selfplay/manifest.json").exists(),
-                    validation_workers=config.validation_workers, verified=verified, retry_turn_limits=True,
-                    progress_callback=lambda done, total: _emit("collect_progress", iteration=r+1, completed=done, total=total))
-            finally:
-                _release_inference_memory()
-        if collection["completed_games"] != config.new_games_per_round or collection["missing_games"]:
-            raise ValueError("collection is incomplete")
-        index_started = time.perf_counter()
-        incoming = build_replay_index([ReplayRun(data_round, raw["run_id"], stage / "selfplay")],
-            max_games=config.new_games_per_round, state_path=stage / "collection_index.json",
-            validation_workers=config.validation_workers, verified=verified)
-        _emit("collection_validated", iteration=r+1, games=len(incoming.games),
-              validation_seconds=collection.get("validation_seconds"),
-              validation_workers=config.validation_workers,
-              turn_limit_retries=collection.get("turn_limit_retries", 0),
-              turn_limit_recovered_games=collection.get("turn_limit_recovered_games", 0),
-              index_seconds=time.perf_counter() - index_started)
-        previous = original
-        if r:
-            prior = state["completed_rounds"][-1]["snapshot"]
-            if sha256(Path(prior["path"])) != prior["sha256"]:
-                raise ValueError("previous replay snapshot changed")
-            previous = read_json(Path(prior["path"]))["games"]
-        new_records = []
-        for game in incoming.games:
-            stamp = archive_stamp(game.path.stat())
-            evidence = verified.archives.get(game.path)
-            if evidence is not None and stamp != evidence.stamp:
-                raise ValueError(f"collection archive changed after validation: {game.path}")
-            new_records.append(game.to_dict() | {"size": stamp.size, "mtime_ns": stamp.mtime_ns})
-        active, removed = retain_games(previous, new_records, original_keys, config, data_round)
-        if fixed_holdout is not None:
-            check_disjoint(fixed_holdout.manifest, active)
-        for game in active:
-            stat = Path(game["path"]).stat()
-            if (stat.st_size, stat.st_mtime_ns) != (game["size"], game["mtime_ns"]):
-                raise ValueError(f"active replay archive changed: {game['path']}")
-        index = make_index({"games": active}, config.cache_bytes)
-        index.cache = cache
-        cache.retain(g.key for g in index.games)
-        active_paths = {str(g.path) for g in index.games}
-        eligibility_cache = {k: v for k, v in eligibility_cache.items() if k[0] in active_paths}
-        train_games = index.split_games("train")
-        old = [g for g in train_games if g.key in original_keys]
-        new = [g for g in train_games if g.key not in original_keys]
-        old_policy = PolicyPool(old, cache, fraction=config.historical_policy_fraction,
-            seed=config.historical_policy_seed, eligibility_cache=eligibility_cache)
-        new_policy = PolicyPool(new, cache, eligibility_cache=eligibility_cache)
-        value = PositionPool(train_games, cache, "value-all-budgets")
-        new_games = sum(_key(g) not in original_keys for g in active)
-        snapshot = {"games": active, "evicted_games": removed, "teacher": teacher,
-            "historical_games": len(active)-new_games, "new_games": new_games,
-            "policy_new_fraction": new_games/len(active),
-            "policy_positions": {"historical": len(old_policy), "new": len(new_policy)},
-            "policy_subsets": {"historical": old_policy.subset_digest, "new": new_policy.subset_digest},
-            "value_positions": len(value)}
-        snapshot["digest"] = _digest(snapshot)
-        snapshot_path = stage / "replay_snapshot.json"
-        if snapshot_path.exists() and read_json(snapshot_path) != snapshot:
-            raise ValueError("active pool/subset changed on resume")
-        write_json(snapshot_path, snapshot)
-        _emit("pool_ready", iteration=r+1, historical_games=snapshot["historical_games"],
-              new_games=new_games, policy_new_fraction=snapshot["policy_new_fraction"],
-              policy_positions=snapshot["policy_positions"], value_positions=len(value))
-        identity = {"protocol": PROTOCOL, "digest": snapshot["digest"]}
-        if auxiliary is not None:
-            identity.update(continuation_auxiliary=continuation_config_identity(auxiliary),
-                digest=_digest({"snapshot": snapshot["digest"], "continuation_auxiliary": continuation_config_identity(auxiliary)}))
-        if config.outcome_lambda is not None:
-            target_path = stage / "lambda_targets.json"
-            previous_sources = {}
-            previous_targets = state["completed_rounds"][-1].get("lambda_targets") if r else None
-            if previous_targets is not None:
-                previous_path = Path(previous_targets["path"])
-                if previous_path.parent.parent == stage.parent:
-                    if sha256(previous_path) != previous_targets["sha256"]:
-                        raise ValueError("Previous round λ manifest changed")
-                    previous_sources = {row["path"]: row["sha256"] for row in read_json(previous_path)["sources"]}
-            archive_targets, target_manifest = prepare_round_targets(output / "lambda_targets", target_path,
-                snapshot, lam=config.outcome_lambda, collection_round=data_round,
-                previous_sources=previous_sources, workers=config.validation_workers)
-            target_digest = _digest(target_manifest)
-            identity.update(outcome_targets_digest=target_digest,
-                digest=_digest({"snapshot": snapshot["digest"], "outcome_targets": target_digest}))
-            _emit("lambda_targets_ready", iteration=r+1, positions=target_manifest["positions"],
-                  eligible_positions=target_manifest["eligible_positions"],
-                  target_coverage=target_manifest["target_coverage"])
-        checkpoints = stage / "checkpoints"
-        saved = sorted(checkpoints.glob("step-*.pt"))
-        if saved or (checkpoints / "initial.pt").exists():
-            learner = learner_type.resume(saved[-1] if saved else checkpoints / "initial.pt", config.learner,
-                replay_identity=identity, round_index=data_round+1, round_steps_target=config.updates_per_round)
+        artifacts = _resume_completed_training(stage, config, teacher, data_round, auxiliary)
+        if artifacts is None:
+            artifacts, steps = _train_round(
+                config, output, stage, teacher, r, data_round, original, original_keys,
+                eligibility_cache, auxiliary, learner_type, cache, retained_arena,
+                holdout_schedule, fixed_holdout, state["completed_rounds"], budget, session,
+            )
+            if budget is not None:
+                budget -= steps
+            if artifacts is None:
+                return state
         else:
-            learner = start_learner(teacher, config, identity, data_round, learner_type)
-            learner.save(checkpoints / "initial.pt")
-        if config.outcome_lambda is not None:
-            learner.outcome_targets, learner.outcome_offsets, learner.outcome_target_mask = archive_targets
-            learner.outcome_target_source = "archive_search"
-            del archive_targets
-        validation = PositionPool(index.split_games("validation"), cache, "validation")
-        validation_rng = DeterministicRng(derive_seed(config.validation_seed, data_round, 0, "validation_subset"))
-        validation_draws = [validation.sample(validation_rng) for _ in range(min(config.validation_positions, len(validation)))]
-        validation_samples = [sample for sample, _ in validation_draws]
-        references = [ref.to_dict() for _, ref in validation_draws]
-        write_json(stage / "validation_references.json", {"references": references, "digest": _digest(references)})
-        def observe(current, checkpoint):
+            _emit("training_reused", iteration=r+1, steps=config.updates_per_round)
             if fixed_holdout is not None:
-                fixed_holdout.observe(current.model, checkpoint, r+1, current.round_train_step)
-            path = stage / "validation" / f"step-{current.round_train_step:09d}.json"
-            if path.exists():
-                if read_json(path)["checkpoint_sha256"] != sha256(checkpoint):
-                    raise ValueError("validation checkpoint changed")
-                return
-            write_json(path, {"step": current.round_train_step, "checkpoint_sha256": sha256(checkpoint),
-                "metrics": current.evaluate_samples(validation_samples), "snapshot_digest": snapshot["digest"],
-                "validation_references_digest": _digest(references),
-                "scope": "fixed pooled validation positions; policy metrics use positive archive weights, value uses all"})
-        if learner.round_train_step == 0:
-            observe(learner, checkpoints / "initial.pt")
-        elif fixed_holdout is not None:
-            # Recover diagnostic nodes saved before a session was interrupted.
-            holdout_schedule.backfill([{"iteration": r+1,
-                "snapshot": {"path": str(snapshot_path), "sha256": sha256(snapshot_path)}}],
-                [s for s in config.validation_steps if s <= learner.round_train_step])
-        remaining_steps = config.updates_per_round - learner.round_train_step
-        if budget is not None:
-            remaining_steps = min(remaining_steps, budget)
-        prefetch = None
-        prefetch_info = None
-        writer = None
-        before = learner.round_train_step
-        prefetch_released_games = prefetch_released_bytes = 0
-        training_ok = False
-        try:
-            if config.training_workers and remaining_steps > 0:
-                from .training_prefetch import SharedReadonlyPrefetch
-                write_json(stage / "prefetch_progress.json", {
-                    "status": "warming", "workers": config.training_workers,
-                    "games": len(train_games)})
-                prefetch_step = learner.round_train_step
-
-                def draw_prefetch_batch(rng):
-                    nonlocal prefetch_step
-                    prefetch_step += 1
-                    return draw_batch(
-                        old_policy, new_policy, value, rng, config.learner.batch_size,
-                        prefetch_step, new_games, len(active), original_keys)
-
-                previous_arena, retained_arena[0] = retained_arena[0], None
-                loader_workers = (
-                    config.loader_workers
-                    if config.loader_workers is not None
-                    else (max(config.training_workers, config.validation_workers)
-                          if len(train_games) >= 1000 else config.training_workers)
-                )
-                prefetch = SharedReadonlyPrefetch(
-                    index,
-                    draw_prefetch_batch,
-                    config.training_workers,
-                    progress=lambda row: _emit("prefetch_load", iteration=r+1, **row),
-                    reuse_cached=True,
-                    retained_arena=previous_arena,
-                    loader_workers=loader_workers)
-                prefetch_info = {
-                    "workers": config.training_workers,
-                    "loader_worker_pids": list(prefetch.loader_worker_pids),
-                    "train_worker_pids": list(prefetch.train_worker_pids),
-                    "loaded_games": len(prefetch.specifications),
-                    "reused_games": prefetch.reused_games,
-                    "decoded_games": prefetch.decoded_games,
-                    "payload_bytes": cache.bytes,
-                    "arena_bytes": prefetch.used_bytes,
-                    "warmup_seconds": prefetch.warmup_seconds,
-                }
-                write_json(stage / "prefetch_progress.json", {"status": "ready", **prefetch_info})
-            writer = HybridReferenceWriter(
-                stage / "usage", session, {"policy": identity, "value": identity},
-                (config.learner.batch_size, config.learner.batch_size), ("policy", "value"))
-            training = run_training_round(learner, steps_target=config.updates_per_round, current_pool=value,
-                history_pool=None, validation_samples=validation_samples, validation_games=len(validation.games),
-                checkpoint_dir=checkpoints, metrics_path=stage / "training_metrics.jsonl", reference_writer=writer,
-                batch_drawer=lambda rng: draw_batch(old_policy, new_policy, value, rng, config.learner.batch_size,
-                    learner.round_train_step+1, new_games, len(active), original_keys),
-                joint_separate_batches=True, checkpoint_steps=config.validation_steps,
-                continuation_auxiliary=auxiliary,
-                encoder_grad_norm_every_steps=config.encoder_grad_norm_every_steps,
-                checkpoint_callback=lambda current, path: observe(current, path) if current.round_train_step in config.validation_steps else None,
-                max_steps_this_session=budget,
-                batch_prefetch=prefetch,
-                progress_callback=lambda row: _emit("train_progress", iteration=r+1, step=row["round_train_step"],
-                    policy_loss=row["policy_loss"], value_loss=row["value_loss"]) if row["round_train_step"] % 50 == 0 else None)
-            training_ok = True
-        finally:
-            try:
-                if prefetch is not None:
-                    before_games, before_bytes = cache.entries, cache.bytes
-                    retain_bytes = (
-                        config.retained_cache_bytes
-                        if training_ok and learner.round_train_step >= config.updates_per_round
-                        else 0
-                    )
-                    retained_arena[0] = prefetch.close(retain_bytes=retain_bytes)
-                    prefetch_released_games = before_games - cache.entries
-                    prefetch_released_bytes = before_bytes - cache.bytes
-            finally:
-                if writer is not None:
-                    writer.close()
-        training["training_workers"] = config.training_workers
-        if prefetch_info is not None:
-            training["prefetch"] = prefetch_info
-        write_json(stage / "training.json", training)
-        if budget is not None:
-            budget -= learner.round_train_step-before
-        if learner.round_train_step < config.updates_per_round:
-            return state
-        final = checkpoints / "final.pt"
-        if not final.exists():
-            learner.save(final)
-        # Release sample views and bound the resident cache during evaluation and
-        # collection. The next replay snapshot prunes keys that leave the pool.
-        prior_cache_bytes = cache.bytes
-        retained_cache_bytes = config.retained_cache_bytes
-        released_games = cache.trim_to(retained_cache_bytes)
-        released_bytes = prior_cache_bytes - cache.bytes
-        if retained_arena[0] is not None and cache.entries == 0:
-            retained_arena[0].close()
-            retained_arena[0] = None
-        released_games += prefetch_released_games
-        released_bytes += prefetch_released_bytes
-        del learner, index, old_policy, new_policy, value, validation
-        del validation_draws, validation_samples, observe
-        _release_inference_memory()
-        heap_trimmed = _trim_cpu_heap()
-        _emit("training_cache_released", iteration=r+1, released_games=released_games,
-              released_bytes=released_bytes, cache_bytes=cache.bytes,
-              retained_arena_bytes=0 if retained_arena[0] is None else retained_arena[0].used_bytes,
-              retained_cache_limit_bytes=retained_cache_bytes,
-              configured_retained_cache_limit_bytes=config.retained_cache_bytes,
-              training_workers=config.training_workers, heap_trimmed=heap_trimmed)
+                holdout_schedule.backfill([{"iteration": r+1, "snapshot": artifacts["snapshot"]}],
+                                          config.validation_steps)
+        final = Path(artifacts["checkpoint"]["path"])
         evaluations = {}
         if fixed_holdout is not None:
             result_path = fixed_holdout.output / "rounds" / f"round-{r:03d}" / "fixed_holdout" / f"step-{config.updates_per_round:09d}.json"
             evaluations["fixed_holdout"] = {"path": str(result_path), "sha256": sha256(result_path),
                 "panel_digest": fixed_holdout.manifest["digest"], "metrics": read_json(result_path)["metrics"]}
-        for name, template, due in (("greedy", config.greedy_evaluation, True),
-                ("search", config.search_evaluation, (r+1) % config.search_evaluation_every_rounds == 0)):
-            if template is not None and due:
-                evaluations[name] = panel(template, final, template["policy_b"]["checkpoint"], stage / f"{name}.json",
-                    opponent_name=template["policy_b"]["name"]).summary
-        completed = {"iteration": r+1, "checkpoint": {"path": str(final), "sha256": sha256(final)},
-            "snapshot": {"path": str(snapshot_path), "sha256": sha256(snapshot_path)}, "evaluations": evaluations}
-        if config.outcome_lambda is not None:
-            completed["lambda_targets"] = {"path": str(target_path), "sha256": sha256(target_path)}
+        for name, template, every in (("greedy", config.greedy_evaluation, config.greedy_evaluation_every_rounds),
+                ("search", config.search_evaluation, config.search_evaluation_every_rounds)):
+            if template is not None and (r+1) % every == 0:
+                evaluations[name] = panel_summary(template, final, template["policy_b"]["checkpoint"], stage / f"{name}.json",
+                    opponent_name=template["policy_b"]["name"])
+        completed = {"iteration": r+1, **artifacts, "evaluations": evaluations}
         state["completed_rounds"].append(completed)
         state["latest_checkpoint"] = completed["checkpoint"]
         write_json(state_path, state)
