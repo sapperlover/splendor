@@ -64,9 +64,11 @@ with open("configs/entity_attention_v1/model_256x4.json") as source:
 
 有限验证已完成：22项相关CPU测试、真实归档4样本的AZ训练／checkpoint恢复、CPU后续更新逐位一致、CUDA eager/compiled前向一致，以及开／中／后期三个S8/N1原生批量搜索根。[结构与验证报告](../../artifacts/entity_attention_256x4_20261014/README.md)保存参数分项、命令与原始产物；这不是正式训练、棋力或大batch吞吐结论。
 
-状态共 25 个 token：1 个全局、2 个玩家、12 张市场牌、双方各 3 张保留牌、3 个贵族、1 张 pending card。已有 148 维全局特征拆为双方各 14 维玩家数值和其余 120 维上下文，包含全部 public_purchased 字段。卡牌、贵族与动作仍使用原 29/17/82 维输入；特征版本和规则版本不变，不读取牌堆或对手暗牌。
+基础模型有 25 个状态 token，包括 1 个全局、2 个玩家、12 张市场牌、双方各 3 张保留牌、3 个贵族和 1 张 pending card。已有 148 维全局特征拆为双方各 14 维玩家数值和其余 120 维上下文，包含全部 public_purchased 字段。卡牌、贵族与动作仍使用原 29/17/82 维输入；特征版本和规则版本不变，不读取牌堆或对手暗牌。
 
 角色 embedding 表示类型、归属和市场层级，同角色集合没有槽位位置参数。无效实体在编码前及 block 后排除；对手盲保留是有效 unknown 实体。候选动作各自作为 query，经一次 cross-attention 读取共享状态，保留 query 残差，再输出 logit。候选互不做 attention。独立 critic 从交互后的全局 token 输出当前行动者视角的无界 value，不读取候选；一次完整前向只编码一次状态。
+
+[128×2](../../configs/entity_attention_v1/model_relations_color_128x2.json) 和 [256×4](../../configs/entity_attention_v1/model_relations_color_256x4.json) 两个颜色预设新增五个颜色 token，并使用 `global_players_all` 价值头。卡牌的费用和奖励色、动作的取筹码、支付和归还，均先对五个颜色向量做无偏置线性投影，再按各槽位的颜色特征加权求和。这样每路投影的输入长度固定为 5，原有颜色模型权重可以直接加载。重排前后的 CPU FP32 前向与梯度在浮点容差内一致。
 
 `build_actor_critic` 是 frozen loader、纯权重 loader 和 AZ checkpoint 的架构分派入口。缺少 architecture 的已知旧格式按 Deep-Sets 构建，未知架构报错；各模型均严格加载 state_dict。新 checkpoint 保存完整结构配置，沿用 AZ 协议。辅助头升级也保留指定的hidden／heads／layers／FFN。PPO训练恢复仍遵循原PPO契约；已有 `entity_attention_policy_value_v1` 双网络组合结构仍固定构造历史128×2分支，不会自动适配本次大模型。
 

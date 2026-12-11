@@ -1,6 +1,6 @@
 # Kirameki 宝神／宝凰离线固定配对评测
 
-在现有固定配对评测中，将对手设为 `kind=kirameki`，并选择宝神 `bga1000-v5` 或宝凰 `phoenix-v1`。两份 2,000 pair 配置默认使用 256×4 R36 的 FPU S1024N4（每世界 1,024 次，4 世界，总 4,096 次）。更换本方 `policy_a` 即可使用其他已有策略或 checkpoint。
+在现有固定配对评测中，将对手设为 `kind=kirameki`，并选择宝神 `bga1000-v5` 或宝凰 `phoenix-v1`。CPU 和 GPU 各有两份 2,000 pair 配置，使用 256×4 R36 的 FPU S1024N4（每世界 1,024 次，4 世界，总 4,096 次）。更换本方 `policy_a` 即可使用其他已有策略或 checkpoint。
 
 ## 架构
 
@@ -8,7 +8,7 @@
 - 隐藏牌、牌堆、盲留、重确定化、CPW、ponder 内部观察队列和 `rootMateProbe` 都由网站引擎持有。本地 checkpoint 只收到 `request_from_snapshot()` 生成的合规 `DecisionRequest`，不会看到对手盲留身份或完整暗牌。
 - 本地策略选出的原生 `Action` 再投影回网站合法动作。主行动、真实黄金支付、逐枚归还、贵族选择、强制 pass 和终局计分都走网站 worker 的合法动作索引。
 - 固定配对约定：`policy_a` 是本地 checkpoint（或现有 baseline），`policy_b` 是 Kirameki。每个 pair 使用同一个 `game_seed`，通过 `humanSeat` 交换物理座位；逻辑上 A 始终是本地一侧，B 始终是 Kirameki。
-- 当前路径使用 Node.js 22 和 WASM CPU。配置中 `device` 设为 `cpu`，省略 `execution`。
+- 顶层 `device` 控制本方 checkpoint 的 PyTorch 推理。对手的 `kirameki.backend` 独立选择 `wasm_cpu` 或 `webgpu`。WebGPU 通过 Dawn 和 Vulkan 在物理 GPU 上执行原版 ONNX 网络，每个 Worker 预热自己的会话。物理设备或会话初始化失败会中止启动。搜索树、CPW、斩杀和规则仍在 CPU 的 WASM 引擎执行。
 
 ## 两档网站预设
 
@@ -46,8 +46,8 @@
 沿用现有固定配对存储：
 
 - `header.json`：完整 config、catalog fingerprint、checkpoint SHA256、Kirameki 资产身份。
-- `pair-XXXXXXX.jsonl` 每局一条，记录座位、种子、终局比分、胜者、购牌数、终局原因、站点状态摘要、USI 棋谱和引擎身份。
-- `summary.json`：与现有 evaluator 相同，附带 `execution_stats.backend=kirameki_node_wasm_cpu`、`checkpoint_identity` 和 `kirameki_identity`。
+- `pair-XXXXXXX.jsonl` 每局一条，记录座位、种子、终局比分、胜者、购牌数、终局原因、站点状态摘要、USI 棋谱和引擎身份。WebGPU 记录另含 `kirameki.inference_device`，保存实际适配器信息及 Dawn、Node 版本。
+- `summary.json`：与现有 evaluator 相同，附带 `execution_stats.backend`（`kirameki_node_wasm_cpu` 或 `kirameki_node_webgpu`）、本方 `local_device`、`checkpoint_identity` 和 `kirameki_identity`。
 - `--resume`：只重跑缺失或损坏 pair；已有完整 pair 的配置、catalog fingerprint、checkpoint 和 Kirameki manifest/weights/site manifest 哈希必须一致。
 
 启动时校验并记录 `manifest.json` 中 16 个文件的 SHA-256。恢复要求资产、适配器源码、双方配置、checkpoint 和牌表身份一致。
@@ -56,7 +56,44 @@
 
 ## 可运行命令
 
-全部命令从仓库根目录执行。先用短 smoke 验证资产和链路，不要直接启动长面板。
+全部命令从仓库根目录执行。先用短 smoke 验证资产和链路。
+
+### GPU
+
+Linux x86_64 上已使用 Node.js 22／24 和 Dawn `webgpu@0.6.2`。该版本的 Dawn 预编译包需要 glibc ≥ 2.34、较新的 libstdc++ 和可用的 Vulkan 驱动。在满足这些条件的机器上，只需把 Dawn 安装在项目运行目录。
+
+```bash
+npm --prefix runtime/kirameki_webgpu install --save-exact webgpu@0.6.2
+```
+
+配置缺省从 `runtime/kirameki_webgpu` 加载 Dawn，支持用 `kirameki.webgpu_package_dir` 覆盖。GPU 模板使用 `webgpu_adapter=NVIDIA` 匹配适配器名称，省略此项则由 Dawn 选择高性能适配器。PyTorch CUDA 设备选择和 Vulkan 适配器选择相互独立，多卡机器需核对两边的设备。
+
+```bash
+# 将 boshen 改为 phoenix 即可运行宝凰面板
+opponent=boshen
+conda run --no-capture-output -n splendor env PYTHONPATH=src \
+  python scripts/run_recorded_evaluation.py \
+  --config "configs/kirameki/checkpoint_vs_${opponent}_gpu_2000pairs.json" \
+  --output "runtime/kirameki_${opponent}_gpu_2000pairs/summary.json" \
+  --resume
+```
+
+GPU 模板的本方使用 `device=cuda`、`workers=1`，对手使用 WebGPU。若本方使用 CPU 且对手使用 WebGPU，可以在现有进程池里配置多个 worker，每个进程会独立加载模型并创建一个 GPU 会话。本入口省略 `execution`，采用固定配对调度。
+
+本次 RTX 4090 D 云机的独立工作目录是 `~/splendor-kirameki-gpu-20261208.gAC3C7`。云机系统 glibc 为 2.31，使用配置中指定的 Node 启动器加载工作目录内的 glibc 2.35 和 NVIDIA EGL Vulkan ICD。评测环境和系统库沿用原来的安装。云机暂存目录可直接运行固定配对入口。
+
+```bash
+ssh -p 20414 u2023212739@10.160.17.102
+cd ~/splendor-kirameki-gpu-20261208.gAC3C7
+opponent=boshen
+conda run --no-capture-output -n splendor env PYTHONPATH=src OMP_NUM_THREADS=1 \
+  python -m splendor.evaluation \
+  --config "runtime/kirameki_gpu_cloud/${opponent}_2000pairs.json" \
+  --output "runtime/kirameki_gpu_cloud/${opponent}_2000pairs/summary.json" \
+  --resume
+```
+
+### CPU
 
 ```bash
 # 宝神 1 pair，R36 greedy，低搜索 16；这是工程 smoke，不是棋力结论
@@ -88,7 +125,7 @@ conda run --no-capture-output -n splendor env PYTHONPATH=src \
   --resume
 ```
 
-`workers` 是并行进程上限。每个进程加载一份本方 checkpoint 和一个 Node 引擎。生产模板分别配置宝神 8 进程、宝凰 4 进程；按机器的 CPU 和内存调整。
+`workers` 是并行进程上限。每个进程加载一份本方 checkpoint 和一个 Node 引擎。CPU 模板分别配置宝神 8 进程、宝凰 4 进程，可按 CPU 和内存调整。
 
 ## 已验证证据
 
@@ -96,12 +133,14 @@ conda run --no-capture-output -n splendor env PYTHONPATH=src \
 - `tests/test_kirameki_engine.py` 的快速回归通过：预设、资产身份、黄金支付、逐枚归还、贵族映射、宝神／宝凰各一次真实搜索、宝凰 ponder 显式校验、proven 斩杀优先。
 - `tests/fixtures/kirameki_mate_case.json` 固定了 seed=1 的 94 步局面；网站 `rootMateProbe` 返回 `proven=true`、`buy:C89/pay:W0U2G1R0K0D0`，worker `aiAction` 在该局面实际选择同一手。
 - 最终双进程验收时，R36 使用 FPU S4N2（总 8 次），宝神 16 次，宝凰 8 + 8 次。两档各 2 pair，共 8 局自然终局，异常与工程截断均为 0。逐对核对了同种子和先后手交换。两档重跑 `--resume` 都跳过已完成配对，逐局日志 SHA-256 一致。原件位于 `runtime/kirameki_engine_acceptance_20261208/final_boshen/` 和 `runtime/kirameki_engine_acceptance_20261208/final_phoenix/`。
+- RTX 4090 D 双方 GPU 验收使用 R36 FPU S4N2（总 8 次），宝神 16 次，宝凰 8 + 8 次。两档各 1 pair，四局均自然终局。逐对核对了同种子、先后手交换、实际 WebGPU 设备以及 `--resume` 前后的 JSONL 哈希。宝神在终局斩杀用例上走出预期着法。
+- 同一云机使用正式预算各验证了一次开局落子。宝神 800 次用时 3.51 秒，宝凰 22,000 次用时 24.93 秒。单手计时从 `aiAction` 开始，模型预热在计时前完成。原件在云机的 `runtime/kirameki_gpu_cloud/`，本地副本在 `runtime/kirameki_gpu_cloud_acceptance_20261208/`。
 - 本机 CPU 单手验证中，宝神 800 次返回合法着法。宝凰 22,000 次在约 3 分钟时仍在搜索，结束了本次单手探针。正式面板和整机吞吐仍待实测。
 - 网站 `stalemate`/`repetition` 的映射代码已加入，但本次真实短局只观察到 `rules` 终局；这两个分支未在真实长局中验证。
 
 ## 限制
 
-- 没有验证 GPU/WebGPU 混合执行；当前只声明 `wasm_cpu`。混合本地非 CPU 推理与网站引擎会直接报错。
+- Kirameki 固定配对使用逐局调度，CUDA pool 尚未接入。WASM CPU 与 WebGPU 的 ONNX 数值和搜索轨迹允许出现差异，正式结果应记录后端和设备。
 - 没有实现网站墙钟 ponder 的逐位等价；`fixed_simulations` 只是可复现的额外预算，必须在报告里保留该口径。
 - 网站 `max-turns`、`timeout`、`resign` 不当作正常规则终局；出现时会以工程截断记录并需要人工检查。
 - 多 worker 的 Node 进程常驻和 pair 级别恢复沿用现有进程池；未做 2000 pair 级本机吞吐验收。

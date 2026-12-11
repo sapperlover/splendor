@@ -8,17 +8,38 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .actor_critic import ActorCritic, TorchDecisionBatch, TorchStateBatch
-from .features import (CARD_FEATURE_NAMES, FEATURE_SCHEMA, FEATURE_SCHEMA_VERSION,
-                       GLOBAL_FEATURE_NAMES, SCALES)
+from .features import (ACTION_FEATURE_NAMES, CARD_FEATURE_NAMES, FEATURE_SCHEMA,
+                       FEATURE_SCHEMA_VERSION, GLOBAL_FEATURE_NAMES,
+                       NOBLE_FEATURE_NAMES, SCALES)
+from .model import GEM_COLORS
 
 
 MARKET_RELATION_FEATURE_NAMES = (
     *(f"opponent_ordinary_deficit_{color}_scaled" for color in ("white", "blue", "green", "red", "black")),
     "opponent_gold_uncovered_deficit_scaled", "self_can_afford", "opponent_can_afford",
 )
+_CARD_KNOWN = CARD_FEATURE_NAMES.index("known")
 _CARD_COST = CARD_FEATURE_NAMES.index("cost_white_scaled")
 _CARD_GOLD = CARD_FEATURE_NAMES.index("gold_uncovered_deficit_scaled")
 _CARD_MARKET_SOURCE = CARD_FEATURE_NAMES.index("source_market")
+_INFERENCE_DTYPES = {
+    "float32": torch.float32,
+    "fp32": torch.float32,
+    "tf32": torch.float32,
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+    "float16": torch.float16,
+    "fp16": torch.float16,
+}
+
+
+def _layer_norm_inference(norm: nn.LayerNorm, value: Tensor) -> Tensor:
+    """Run the sensitive normalization in its parameter precision."""
+
+    weight = norm.weight
+    if weight is None or weight.dtype == value.dtype:
+        return norm(value)
+    return norm(value.to(weight.dtype)).to(value.dtype)
 
 
 def market_purchase_relations(
@@ -63,6 +84,7 @@ class EntityAttentionConfig:
     dropout: float = 0.0
     market_relations: bool = False
     value_readout: str = "global"
+    color_tokens: bool = False
 
     def __post_init__(self) -> None:
         if self.architecture != "entity_attention_v1":
@@ -76,8 +98,12 @@ class EntityAttentionConfig:
             raise ValueError("entity_attention_v1 hidden must be divisible by heads")
         if type(self.market_relations) is not bool:
             raise ValueError("market_relations must be boolean")
-        if self.value_readout not in ("global", "global_players_market"):
+        if type(self.color_tokens) is not bool:
+            raise ValueError("color_tokens must be boolean")
+        if self.value_readout not in ("global", "global_players_market", "global_players_all"):
             raise ValueError("invalid value_readout")
+        if self.value_readout == "global_players_all" and not self.color_tokens:
+            raise ValueError("global_players_all requires color_tokens")
         if self.dropout != 0:
             raise ValueError("entity_attention_v1 requires dropout0")
 
@@ -90,12 +116,47 @@ class EntityAttentionLayer(nn.Module):
         self.key = nn.Linear(hidden, hidden)
         self.value = nn.Linear(hidden, hidden)
         self.output = nn.Linear(hidden, hidden)
+        self._fused_ops = False
+        self._fused_qkv_weight: Tensor | None = None
+        self._fused_qkv_bias: Tensor | None = None
+        self._fused_kv_weight: Tensor | None = None
+        self._fused_kv_bias: Tensor | None = None
 
-    def forward(self, query: Tensor, memory: Tensor, valid: Tensor) -> Tensor:
+    def configure_inference(self, *, fused_entity_ops: bool) -> None:
+        self._fused_ops = fused_entity_ops
+        if not fused_entity_ops:
+            self._fused_qkv_weight = self._fused_qkv_bias = None
+            self._fused_kv_weight = self._fused_kv_bias = None
+            return
+        # Plain tensors are deliberately not registered: historical checkpoints
+        # keep their exact query/key/value keys and training state is untouched.
+        self._fused_qkv_weight = torch.cat(
+            (self.query.weight, self.key.weight, self.value.weight), dim=0).detach().contiguous()
+        self._fused_qkv_bias = torch.cat(
+            (self.query.bias, self.key.bias, self.value.bias), dim=0).detach().contiguous()
+        self._fused_kv_weight = torch.cat(
+            (self.key.weight, self.value.weight), dim=0).detach().contiguous()
+        self._fused_kv_bias = torch.cat(
+            (self.key.bias, self.value.bias), dim=0).detach().contiguous()
+
+    def forward(self, query: Tensor, memory: Tensor, valid: Tensor, *,
+                self_attention: bool = False) -> Tensor:
         def split(x: Tensor) -> Tensor:
             return x.reshape(x.shape[0], x.shape[1], self.heads, -1).transpose(1, 2)
+        if self._fused_ops and self._fused_qkv_weight is not None:
+            if self_attention:
+                qkv = F.linear(query, self._fused_qkv_weight, self._fused_qkv_bias)
+                query_projection, key_projection, value_projection = qkv.chunk(3, dim=-1)
+            else:
+                query_projection = F.linear(query, self.query.weight, self.query.bias)
+                kv = F.linear(memory, self._fused_kv_weight, self._fused_kv_bias)
+                key_projection, value_projection = kv.chunk(2, dim=-1)
+        else:
+            query_projection = self.query(query)
+            key_projection = self.key(memory)
+            value_projection = self.value(memory)
         attended = F.scaled_dot_product_attention(
-            split(self.query(query)), split(self.key(memory)), split(self.value(memory)),
+            split(query_projection), split(key_projection), split(value_projection),
             attn_mask=valid[:, None, None, :], dropout_p=0.0,
         )
         joined = attended.transpose(1, 2).reshape(query.shape[0], query.shape[1], -1)
@@ -112,11 +173,26 @@ class EntityBlock(nn.Module):
             nn.Linear(config.hidden, config.ffn_hidden), nn.GELU(), nn.Dropout(0.0),
             nn.Linear(config.ffn_hidden, config.hidden), nn.Dropout(0.0),
         )
+        self._fused_ops = False
+
+    def configure_inference(self, *, fused_entity_ops: bool) -> None:
+        self._fused_ops = fused_entity_ops
+        self.attention.configure_inference(fused_entity_ops=fused_entity_ops)
+
+    def _ffn_forward(self, tokens: Tensor) -> Tensor:
+        if self._fused_ops:
+            first, _gelu, _dropout, second, _final_dropout = self.ffn
+            # Explicit GEMM -> GELU -> GEMM pattern lets Inductor choose a
+            # fused epilogue; no hand-written fused kernel is claimed.
+            return F.linear(F.gelu(F.linear(tokens, first.weight, first.bias)),
+                            second.weight, second.bias)
+        return self.ffn(tokens)
 
     def forward(self, tokens: Tensor, valid: Tensor) -> Tensor:
-        normalized = self.attention_norm(tokens)
-        tokens = tokens + self.attention(normalized, normalized, valid)
-        tokens = tokens + self.ffn(self.ffn_norm(tokens))
+        normalized = _layer_norm_inference(self.attention_norm, tokens)
+        tokens = tokens + self.attention(normalized, normalized, valid, self_attention=True)
+        normalized = _layer_norm_inference(self.ffn_norm, tokens)
+        tokens = tokens + self._ffn_forward(normalized)
         return torch.where(valid.unsqueeze(-1), tokens, 0)
 
 
@@ -127,7 +203,8 @@ class GlobalValueHead(nn.Module):
                                      nn.GELU(), nn.Linear(hidden, outputs))
 
     def forward(self, state: tuple[Tensor, Tensor]) -> Tensor:
-        return self.network(state[0][:, 0])
+        entities, _valid = state
+        return self.network(entities[:, 0].float())
 
 
 class PlayersMarketValueHead(nn.Module):
@@ -139,14 +216,45 @@ class PlayersMarketValueHead(nn.Module):
 
     def forward(self, state: tuple[Tensor, Tensor]) -> Tensor:
         entities, valid = state
+        entities = entities.float()
         market_valid = valid[:, 3:15].unsqueeze(-1)
         market = torch.where(market_valid, entities[:, 3:15], 0).sum(1)
         market = market / market_valid.sum(1).clamp_min(1)
         return self.network(torch.cat((entities[:, 0], entities[:, 1], entities[:, 2], market), dim=-1))
 
 
+class AllEntitiesValueHead(nn.Module):
+    """Read every semantic entity group, including the five color tokens."""
+
+    def __init__(self, hidden: int, outputs: int = 1) -> None:
+        super().__init__()
+        self.network = nn.Sequential(nn.LayerNorm(8 * hidden), nn.Linear(8 * hidden, hidden),
+                                     nn.GELU(), nn.Linear(hidden, outputs))
+
+    @staticmethod
+    def _masked_mean(values: Tensor, valid: Tensor) -> Tensor:
+        mask = valid.unsqueeze(-1)
+        return torch.where(mask, values, 0).sum(1) / mask.sum(1).clamp_min(1)
+
+    def forward(self, state: tuple[Tensor, Tensor]) -> Tensor:
+        entities, valid = state
+        entities = entities.float()
+        market = self._masked_mean(entities[:, 3:15], valid[:, 3:15])
+        self_reserved = self._masked_mean(entities[:, 15:18], valid[:, 15:18])
+        opponent_reserved = self._masked_mean(entities[:, 18:21], valid[:, 18:21])
+        nobles = self._masked_mean(entities[:, 21:24], valid[:, 21:24])
+        colors = entities[:, 25:30].mean(1)
+        return self.network(torch.cat((
+            entities[:, 0], entities[:, 1], entities[:, 2], market,
+            self_reserved, opponent_reserved, nobles, colors), dim=-1))
+
+
 def _value_head(hidden: int, readout: str, outputs: int = 1) -> nn.Module:
-    return GlobalValueHead(hidden, outputs) if readout == "global" else PlayersMarketValueHead(hidden, outputs)
+    if readout == "global":
+        return GlobalValueHead(hidden, outputs)
+    if readout == "global_players_market":
+        return PlayersMarketValueHead(hidden, outputs)
+    return AllEntitiesValueHead(hidden, outputs)
 
 
 class EntityAttention(ActorCritic):
@@ -154,6 +262,8 @@ class EntityAttention(ActorCritic):
     def __init__(self, config: EntityAttentionConfig | None = None) -> None:
         nn.Module.__init__(self)
         self.config = config or EntityAttentionConfig()
+        self._inference_dtype = torch.float32
+        self._fused_entity_ops = False
         hidden = self.config.hidden
         # Player numeric blocks have identical ordering; every remaining global field
         # (including all public_purchased bits and phase/pending context) is retained.
@@ -167,6 +277,44 @@ class EntityAttention(ActorCritic):
             tuple(i for i in range(FEATURE_SCHEMA.global_dim) if i not in own + other),
             dtype=torch.long), persistent=False)
         assert len(own) == len(other) == 14
+        gem_names = tuple(color.value for color in GEM_COLORS)
+        global_color_names = (
+            "bank_{}_scaled", "self_token_{}_scaled", "self_bonus_{}_scaled",
+            "opponent_token_{}_scaled", "opponent_bonus_{}_scaled",
+        )
+        self.register_buffer("_color_global_indices", torch.tensor(tuple(
+            tuple(GLOBAL_FEATURE_NAMES.index(name.format(color)) for color in gem_names)
+            for name in global_color_names), dtype=torch.long), persistent=False)
+        self.register_buffer("_card_public_mask", torch.tensor(tuple(
+            name in ("valid", "known") or name.startswith(("tier_", "source_"))
+            for name in CARD_FEATURE_NAMES
+        ), dtype=torch.bool), persistent=False)
+        self.register_buffer("_card_market_color_indices", torch.tensor(tuple(
+            tuple(CARD_FEATURE_NAMES.index(name.format(color)) for color in gem_names)
+            for name in ("cost_{}_scaled", "bonus_{}", "ordinary_deficit_{}_scaled")
+        ), dtype=torch.long), persistent=False)
+        self.register_buffer("_card_self_color_indices", torch.tensor(tuple(
+            tuple(CARD_FEATURE_NAMES.index(name.format(color)) for color in gem_names)
+            for name in ("cost_{}_scaled", "bonus_{}")
+        ), dtype=torch.long), persistent=False)
+        self.register_buffer("_card_opponent_color_indices", torch.tensor(tuple(
+            tuple(CARD_FEATURE_NAMES.index(f"cost_{color}_scaled") for color in gem_names)
+            for _name in ("cost_{}_scaled",)
+        ), dtype=torch.long), persistent=False)
+        self.register_buffer("_card_cost_color_indices", torch.tensor(
+            tuple(CARD_FEATURE_NAMES.index(f"cost_{color}_scaled") for color in gem_names),
+            dtype=torch.long), persistent=False)
+        self.register_buffer("_card_bonus_color_indices", torch.tensor(
+            tuple(CARD_FEATURE_NAMES.index(f"bonus_{color}") for color in gem_names),
+            dtype=torch.long), persistent=False)
+        noble_color_names = ("requirement_{}_scaled", "self_gap_{}_scaled", "opponent_gap_{}_scaled")
+        self.register_buffer("_noble_color_indices", torch.tensor(tuple(
+            tuple(NOBLE_FEATURE_NAMES.index(name.format(color)) for color in gem_names)
+            for name in noble_color_names), dtype=torch.long), persistent=False)
+        self.register_buffer("_action_color_indices", torch.tensor(tuple(
+            tuple(ACTION_FEATURE_NAMES.index(name.format(color)) for color in gem_names)
+            for name in ("take_{}_scaled", "payment_{}_scaled", "return_{}_scaled")
+        ), dtype=torch.long), persistent=False)
         self.context_encoder = nn.Linear(self.context_indices.numel(), hidden)
         self.player_encoder = nn.Linear(14, hidden)
         self.card_encoder = nn.Linear(FEATURE_SCHEMA.card_dim, hidden)
@@ -183,6 +331,16 @@ class EntityAttention(ActorCritic):
         self.critic = _value_head(hidden, self.config.value_readout)
         if self.config.market_relations:
             self.market_relation_encoder = nn.Linear(len(MARKET_RELATION_FEATURE_NAMES), hidden, bias=False)
+        if self.config.color_tokens:
+            self.color_encoder = nn.Sequential(nn.Linear(14, hidden), nn.GELU(), nn.Linear(hidden, hidden))
+            self.color_input_norm = nn.LayerNorm(hidden)
+            self.color_id_embedding = nn.Embedding(5, hidden)
+            self.card_cost_color_proj = nn.Linear(hidden, hidden, bias=False)
+            self.card_bonus_color_proj = nn.Linear(hidden, hidden, bias=False)
+            self.noble_req_color_proj = nn.Linear(hidden, hidden, bias=False)
+            self.action_take_color_proj = nn.Linear(hidden, hidden, bias=False)
+            self.action_payment_color_proj = nn.Linear(hidden, hidden, bias=False)
+            self.action_return_color_proj = nn.Linear(hidden, hidden, bias=False)
         self.register_buffer("market_token_scales", torch.tensor(
             SCALES.token_by_color[:5], dtype=torch.float32), persistent=False)
         self.register_buffer("market_gold_scale", torch.tensor(
@@ -208,23 +366,64 @@ class EntityAttention(ActorCritic):
                 + self.owner_embedding.weight[self._role_owners]
                 + self.tier_embedding.weight[self._role_tiers])
 
+    def configure_inference(self, *, precision: str, fused_entity_ops: bool) -> None:
+        """Select inference-only numeric precision and merged frozen operators."""
+
+        try:
+            dtype = _INFERENCE_DTYPES[precision]
+        except KeyError as error:
+            raise ValueError(f"unsupported entity attention precision: {precision}") from error
+        if type(fused_entity_ops) is not bool:
+            raise ValueError("fused_entity_ops must be bool")
+        # The copied frozen model keeps half-precision GEMMs/attention while
+        # the sensitive normalization and prediction heads stay FP32.
+        self.to(dtype)
+        for block in self.blocks:
+            block.attention_norm.to(torch.float32)
+            block.ffn_norm.to(torch.float32)
+        self.query_norm.to(torch.float32)
+        self.memory_norm.to(torch.float32)
+        if self.config.color_tokens:
+            self.color_input_norm.to(torch.float32)
+        self.actor.to(torch.float32)
+        self.critic.to(torch.float32)
+        for name in ("score_head", "remaining_turns_head"):
+            head = getattr(self, name, None)
+            if isinstance(head, nn.Module):
+                head.to(torch.float32)
+        self.market_token_scales = self.market_token_scales.float()
+        self.market_gold_scale = self.market_gold_scale.float()
+        self._inference_dtype = dtype
+        self._fused_entity_ops = fused_entity_ops
+        for block in self.blocks:
+            block.configure_inference(fused_entity_ops=fused_entity_ops)
+        self.cross_attention.configure_inference(fused_entity_ops=fused_entity_ops)
+
     def shared_encoder_parameters(self):
         """State encoder only; exclude action queries and all prediction heads."""
         modules = (self.context_encoder, self.player_encoder, self.card_encoder, self.noble_encoder,
                    self.type_embedding, self.owner_embedding, self.tier_embedding, self.blocks)
         if self.config.market_relations:
             modules += (self.market_relation_encoder,)
+        if self.config.color_tokens:
+            modules += (self.color_encoder, self.color_input_norm, self.color_id_embedding,
+                        self.card_cost_color_proj, self.card_bonus_color_proj,
+                        self.noble_req_color_proj)
         return tuple(parameter for module in modules for parameter in module.parameters())
 
     def encode_state(self, batch: TorchDecisionBatch | TorchStateBatch) -> tuple[Tensor, Tensor]:
         global_features = batch.global_features
+        compute_dtype = self._inference_dtype
+        compute_global = (global_features if global_features.dtype == compute_dtype
+                          else global_features.to(compute_dtype))
         batch_size = global_features.shape[0]
         opponent_features = global_features[:, self.opponent_indices]
         players = self.player_encoder(torch.cat((
-            global_features[:, self.self_indices], opponent_features), dim=0)).split(batch_size)
+            compute_global[:, self.self_indices],
+            compute_global[:, self.opponent_indices]), dim=0)).split(batch_size)
         roles = self._role_weights()
         base = torch.cat((
-            self.context_encoder(global_features[:, self.context_indices]).unsqueeze(1),
+            self.context_encoder(compute_global[:, self.context_indices]).unsqueeze(1),
             players[0].unsqueeze(1), players[1].unsqueeze(1)), dim=1) + roles[:3].unsqueeze(0)
 
         card_sets = (
@@ -237,8 +436,51 @@ class EntityAttention(ActorCritic):
         )
         card_features = torch.cat(tuple(features for features, _mask in card_sets), dim=1)
         card_mask = torch.cat(tuple(mask for _features, mask in card_sets), dim=1)
-        encoded_cards = (self.card_encoder(torch.where(card_mask.unsqueeze(-1), card_features, 0))
-                         + roles[self._card_roles])
+        card_input = (card_features if card_features.dtype == compute_dtype
+                      else card_features.to(compute_dtype))
+        noble_valid = batch.nobles_mask
+        noble_input = (batch.nobles if batch.nobles.dtype == compute_dtype
+                       else batch.nobles.to(compute_dtype))
+        card_encoder_input = torch.where(card_mask.unsqueeze(-1), card_input, 0)
+        if self.config.color_tokens:
+            card_known = card_mask & (card_input[..., _CARD_KNOWN] > 0.5)
+            card_encoder_input = torch.where(
+                card_known.unsqueeze(-1) | self._card_public_mask, card_encoder_input, 0)
+        encoded_cards = self.card_encoder(card_encoder_input) + roles[self._card_roles]
+        if self.config.color_tokens:
+            market_slots = 3 * FEATURE_SCHEMA.market_capacity
+            self_start = market_slots
+            opponent_start = self_start + FEATURE_SCHEMA.reserved_capacity
+            market_values = torch.where(
+                card_known[:, :market_slots, None, None],
+                card_input[:, :market_slots, :][..., self._card_market_color_indices], 0).sum(1)
+            self_values = torch.where(
+                card_known[:, self_start:opponent_start, None, None],
+                card_input[:, self_start:opponent_start, :][..., self._card_self_color_indices], 0).sum(1)
+            opponent_values = torch.where(
+                card_known[:, opponent_start:-1, None, None],
+                card_input[:, opponent_start:-1, :][..., self._card_opponent_color_indices], 0).sum(1)
+            noble_values = torch.where(
+                noble_valid[:, :, None, None],
+                noble_input[..., self._noble_color_indices], 0).sum(1)
+            color_features = torch.cat((
+                compute_global[:, self._color_global_indices].transpose(1, 2),
+                market_values.transpose(1, 2) / 12.0,
+                self_values.transpose(1, 2) / 3.0,
+                opponent_values.transpose(1, 2) / 3.0,
+                noble_values.transpose(1, 2) / 3.0,
+            ), dim=-1)
+            color_init = self.color_encoder(color_features)
+            color_init = color_init + self.color_id_embedding.weight.unsqueeze(0)
+            color_init = _layer_norm_inference(self.color_input_norm, color_init)
+            card_costs_5 = torch.where(
+                card_known.unsqueeze(-1), card_input[..., self._card_cost_color_indices], 0)
+            card_bonus_5 = torch.where(
+                card_known.unsqueeze(-1), card_input[..., self._card_bonus_color_indices], 0)
+            encoded_cards = (
+                encoded_cards
+                + torch.einsum("bnc,bch->bnh", card_costs_5, self.card_cost_color_proj(color_init))
+                + torch.einsum("bnc,bch->bnh", card_bonus_5, self.card_bonus_color_proj(color_init)))
         if self.config.market_relations:
             # Public market reservations use the same relation projection.
             # Self-known deck reservations retain their original private
@@ -247,27 +489,52 @@ class EntityAttention(ActorCritic):
             relations = market_purchase_relations(
                 card_features[:, :-1], public_mask, opponent_features,
                 self.market_token_scales, self.market_gold_scale)
+            if relations.dtype != compute_dtype:
+                relations = relations.to(compute_dtype)
             encoded_cards = torch.cat((
                 encoded_cards[:, :-1] + self.market_relation_encoder(relations),
                 encoded_cards[:, -1:]), dim=1)
         encoded_cards = torch.where(card_mask.unsqueeze(-1), encoded_cards, 0)
 
-        noble_valid = batch.nobles_mask
-        encoded_nobles = (self.noble_encoder(torch.where(noble_valid.unsqueeze(-1), batch.nobles, 0))
+        encoded_nobles = (self.noble_encoder(torch.where(noble_valid.unsqueeze(-1), noble_input, 0))
                           + roles[8])
+        if self.config.color_tokens:
+            noble_req_5 = torch.where(
+                noble_valid.unsqueeze(-1), noble_input[..., self._noble_color_indices[0]], 0)
+            encoded_nobles = encoded_nobles + self.noble_req_color_proj(
+                torch.einsum("bnc,bch->bnh", noble_req_5, color_init))
         encoded_nobles = torch.where(noble_valid.unsqueeze(-1), encoded_nobles, 0)
         valid = torch.cat((self._base_valid.expand(batch_size, -1), card_mask[:, :-1], noble_valid, card_mask[:, -1:]), dim=1)
         entities = torch.cat((base, encoded_cards[:, :-1], encoded_nobles, encoded_cards[:, -1:]), dim=1)
+        if self.config.color_tokens:
+            entities = torch.cat((entities, color_init), dim=1)
+            valid = torch.cat((valid, valid.new_ones(
+                (batch_size, len(GEM_COLORS)), dtype=torch.bool)), dim=1)
         for block in self.blocks:
             entities = block(entities, valid)
         return entities, valid
 
     def _actor_logits(self, prepared: TorchDecisionBatch, state: tuple[Tensor, Tensor]) -> Tensor:
         raw = torch.where(prepared.candidate_mask.unsqueeze(-1), prepared.candidate_features, 0)
+        if raw.dtype != self._inference_dtype:
+            raw = raw.to(self._inference_dtype)
         query = self.action_encoder(raw)
         memory, valid = state
-        query = query + self.cross_attention(self.query_norm(query), self.memory_norm(memory), valid)
-        return self.actor(query).squeeze(-1)
+        if self.config.color_tokens:
+            color_out = memory[:, -len(GEM_COLORS):]
+            take_5 = raw[..., self._action_color_indices[0]]
+            pay_5 = raw[..., self._action_color_indices[1]]
+            ret_5 = raw[..., self._action_color_indices[2]]
+            # Bias-free projections commute with the weighted sum across colors.
+            query = (
+                query
+                + torch.einsum("bkc,bch->bkh", take_5, self.action_take_color_proj(color_out))
+                + torch.einsum("bkc,bch->bkh", pay_5, self.action_payment_color_proj(color_out))
+                + torch.einsum("bkc,bch->bkh", ret_5, self.action_return_color_proj(color_out)))
+        query = query + self.cross_attention(
+            _layer_norm_inference(self.query_norm, query),
+            _layer_norm_inference(self.memory_norm, memory), valid)
+        return self.actor(query.float()).squeeze(-1).float()
 
     def build_actor_projection(self):
         raise ValueError("entity_attention_v1 requires actor_projection=false")
@@ -285,6 +552,7 @@ class EntityAttentionAuxConfig:
     market_relations: bool = False
     value_readout: str = "global"
     predict_score: bool = True
+    color_tokens: bool = False
 
     def __post_init__(self):
         if self.architecture != "entity_attention_aux_v1":
@@ -294,7 +562,8 @@ class EntityAttentionAuxConfig:
         EntityAttentionConfig(feature_schema_version=self.feature_schema_version,
                               hidden=self.hidden, heads=self.heads, layers=self.layers,
                               ffn_hidden=self.ffn_hidden, dropout=self.dropout,
-                              market_relations=self.market_relations, value_readout=self.value_readout)
+                              market_relations=self.market_relations, color_tokens=self.color_tokens,
+                              value_readout=self.value_readout)
 
 
 class EntityAttentionAux(EntityAttention):
@@ -305,7 +574,9 @@ class EntityAttentionAux(EntityAttention):
         super().__init__(EntityAttentionConfig(feature_schema_version=config.feature_schema_version,
                                               hidden=config.hidden, heads=config.heads, layers=config.layers,
                                               ffn_hidden=config.ffn_hidden, dropout=config.dropout,
-                                              market_relations=config.market_relations, value_readout=config.value_readout))
+                                              market_relations=config.market_relations,
+                                              color_tokens=config.color_tokens,
+                                              value_readout=config.value_readout))
         self.config = config
         self.score_head = _value_head(config.hidden, config.value_readout)
         self.remaining_turns_head = _value_head(config.hidden, config.value_readout)
@@ -383,6 +654,14 @@ class EntityAttentionPolicyValue(ActorCritic):
 
     def _actor_logits(self, prepared: TorchDecisionBatch, state):
         return self.policy_model._actor_logits(prepared, state[0])
+
+    def configure_inference(self, *, precision: str, fused_entity_ops: bool) -> None:
+        for branch in (self.policy_model, self.value_model):
+            configure = getattr(branch, "configure_inference", None)
+            if not callable(configure):
+                raise ValueError(
+                    "precision and fused_entity_ops require entity attention branches")
+            configure(precision=precision, fused_entity_ops=fused_entity_ops)
 
     def _policy_logits_prepared(self, prepared, *, projection=None):
         if projection is not None:

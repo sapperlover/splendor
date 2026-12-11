@@ -1,6 +1,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
+#include "native_leaf_cache.h"
 #include <algorithm>
 #include <chrono>
 #include <array>
@@ -317,9 +318,10 @@ static std::vector<Action> decide(State& s,const Catalog& c) {
         return a;
     }
 }
-static int apply_folded(State& s,const Action& a,const Catalog& c,bool fold,int cap,std::vector<Action>& trail) {
+static int apply_folded(State& s,const Action& a,const Catalog& c,bool fold,int cap,std::vector<Action>& trail,
+                        std::vector<Action>& next) {
     apply(s,a,c);trail.push_back(a);int transitions=1;
-    std::vector<Action> next=decide(s,c);
+    next=decide(s,c);
     while(fold && s.phase!=4 && next.size()==1 && transitions<cap) {
         apply(s,next[0],c);trail.push_back(next[0]);++transitions;next=decide(s,c);
     }
@@ -776,9 +778,10 @@ class SearchJob {
                 if(e.child>=0){node_index=e.child;continue;}
                 State child=w.nodes[node_index].state;
                 std::vector<Action> trail;
+                std::vector<Action> next;
                 current_attempted=w.nodes[node_index].actions[edge_index];has_attempted=true;
                 auto rule_start=std::chrono::steady_clock::now();
-                int steps=apply_folded(child,w.nodes[node_index].actions[edge_index],catalog,cfg.fold,cfg.max_transitions,trail);
+                int steps=apply_folded(child,w.nodes[node_index].actions[edge_index],catalog,cfg.fold,cfg.max_transitions,trail,next);
                 rule_seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-rule_start).count();
                 has_attempted=false;
                 transitions+=steps;folded+=steps-1;
@@ -789,8 +792,7 @@ class SearchJob {
                     ++terminal_hits;backup(w,path,child.winner==root_actor?1:child.winner<0?0:-1);break;
                 }
                 bool cap=steps>=cfg.max_transitions;if(cap)++cap_hits;
-                Leaf leaf{std::move(child),{},std::move(path),std::move(branch),steps,w.completed,cap};
-                if(!cap)leaf.actions=actions(leaf.state,catalog);
+                Leaf leaf{std::move(child),cap?std::vector<Action>{}:std::move(next),std::move(path),std::move(branch),steps,w.completed,cap};
                 w.leaves.emplace(w.completed,std::move(leaf));++model_positions;break;
             }
         }
@@ -1770,4 +1772,20 @@ PYBIND11_MODULE(_native_search,m) {
         .def("pending_width",&SearchJob::pending_width)
         .def("pending_rows",&SearchJob::pending_rows)
         .def("root_pending_now",&SearchJob::root_pending_now);
+    py::class_<splendor_leaf_cache::NativeLeafCache>(m,"NativeLeafCache")
+        .def(py::init<size_t>(),py::arg("capacity_rows"))
+        .def("prepare",&splendor_leaf_cache::NativeLeafCache::prepare,
+             py::arg("floats").noconvert(),py::arg("masks").noconvert(),py::arg("widths").noconvert(),
+             py::arg("rows"),
+             py::arg("float_stride"),py::arg("mask_stride"),
+             py::arg("state_float_count"),py::arg("candidate_mask_offset"),
+             py::arg("action_dim"),py::arg("result_width"),py::arg("identity"))
+        .def("restore_policy_fused",&splendor_leaf_cache::NativeLeafCache::restore_policy_fused,
+             py::arg("miss").noconvert(),py::arg("output").noconvert())
+        .def("restore_policy_parts",&splendor_leaf_cache::NativeLeafCache::restore_policy_parts,
+             py::arg("logits").noconvert(),py::arg("values").noconvert(),
+             py::arg("output").noconvert())
+        .def("restore_value",&splendor_leaf_cache::NativeLeafCache::restore_value,
+             py::arg("miss").noconvert(),py::arg("output").noconvert())
+        .def("stats",&splendor_leaf_cache::NativeLeafCache::stats);
 }

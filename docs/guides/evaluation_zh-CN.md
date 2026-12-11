@@ -266,4 +266,4 @@ conda run --no-capture-output -n splendor env PYTHONPATH=src \
 
 ## Kirameki 宝神／宝凰固定配对
 
-下载的网站原生引擎已接入本文的固定配对 runner，支持 checkpoint 对 `bga1000-v5`（宝神）和 `phoenix-v1`（宝凰）的成对 seed、座位交换、pair JSONL、summary、resume 和资产身份校验。当前实测后端仅本地 WASM CPU；宝凰的网站墙钟 ponder 不能逐位复现，离线使用显式 `disabled` 或固定可复现模拟预算，并必须标明非网站等价。配置、命令、终局斩杀证据和限制见 [`kirameki_engine_evaluation_zh-CN.md`](kirameki_engine_evaluation_zh-CN.md)。
+下载的网站原生引擎已接入固定配对评测，支持 checkpoint 对 `bga1000-v5`（宝神）和 `phoenix-v1`（宝凰）的成对种子、座位交换、pair JSONL、summary、resume 和资产身份校验。对手推理可用 WASM CPU 或 WebGPU，本方可用 PyTorch CPU 或 CUDA。宝凰使用显式 `disabled` 或固定额外模拟预算处理网站的墙钟 ponder。配置、命令、终局斩杀证据和限制见[宝神和宝凰离线评测](kirameki_engine_evaluation_zh-CN.md)。

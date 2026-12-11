@@ -1,5 +1,7 @@
 import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 
 const params = JSON.parse(process.argv[2]);
@@ -75,14 +77,93 @@ async function probeMate(message) {
   }
 }
 
+async function setupWebGpu() {
+  const require = createRequire(join(params.webgpuPackageDir, 'package.json'));
+  let entry;
+  try {
+    entry = pathToFileURL(require.resolve('webgpu'));
+  } catch (error) {
+    throw new Error(`Dawn webgpu is missing from ${params.webgpuPackageDir}`, { cause: error });
+  }
+  const { create, globals } = await import(entry.href);
+  const { version } = JSON.parse(await readFile(new URL('./package.json', entry), 'utf8'));
+  Object.assign(globalThis, globals);
+  const options = ['backend=vulkan'];
+  if (params.webgpuAdapter !== null) options.push(`adapter=${params.webgpuAdapter}`);
+  const gpu = create(options);
+  Object.defineProperty(navigator, 'gpu', { value: gpu });
+  const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
+  const info = adapter?.info;
+  if (
+    !info?.vendor || adapter.isFallbackAdapter || info.isFallbackAdapter ||
+    /llvmpipe|lavapipe|swiftshader|software|basic render/i.test(
+      `${info.vendor} ${info.architecture} ${info.description}`,
+    )
+  ) {
+    throw new Error('Kirameki WebGPU requires a physical Vulkan adapter');
+  }
+  globalThis.kiramekiGpuAdapter = adapter;
+  globalThis.kiramekiGpuInfo = {
+    backend: 'webgpu',
+    dawn_version: version,
+    node_version: process.version,
+    vendor: info.vendor,
+    architecture: info.architecture,
+    device: info.device,
+    description: info.description,
+  };
+}
+
+function patchWorker(source, start, end, replacement) {
+  const index = source.indexOf(start);
+  const stop = end ? source.indexOf(end, index + start.length) : index + start.length;
+  if (index < 0 || source.indexOf(start, index + start.length) >= 0 || stop < 0) {
+    throw new Error(`Kirameki worker differs from the supported release at ${start}`);
+  }
+  return source.slice(0, index) + replacement + source.slice(stop);
+}
+
+let workerSource = await readFile(fileURLToPath(params.assets.workerJs), 'utf8');
 // The frozen site's interactive game pads every AI action to two seconds.
-// Inject its own no-op wait dependency, as used by the bundled benchmark game.
-const workerSource = await readFile(fileURLToPath(params.assets.workerJs), 'utf8');
-const interactiveGame = 'new he({engine:K(),ort:I,sessionFor:We,tuning:fe})';
-const sites = workerSource.split(interactiveGame);
-if (sites.length !== 2) throw new Error('Kirameki worker differs from the supported release');
-const offlineGame = 'new he({engine:K(),ort:I,sessionFor:We,tuning:fe,wait:async()=>{}})';
-await import(`data:text/javascript;base64,${Buffer.from(sites.join(offlineGame)).toString('base64')}`);
+workerSource = patchWorker(
+  workerSource,
+  'new he({engine:K(),ort:I,sessionFor:We,tuning:fe})',
+  null,
+  'new he({engine:K(),ort:I,sessionFor:We,tuning:fe,wait:async()=>{}})',
+);
+if (!params.noGpu) {
+  await setupWebGpu();
+  // Use the site's WebGPU session and fixed-batch adapter without its CPU
+  // benchmark or fallback. Warm the configured model before the first game.
+  workerSource = patchWorker(
+    workerSource,
+    'async function cs(t,e,n){',
+    'var sr=new Map',
+    `async function cs(modelId,bytes,stateDim) {
+      if (!ie) throw new Error('Kirameki Worker could not enable WebGPU');
+      I.env.webgpu.adapter = globalThis.kiramekiGpuAdapter;
+      const batch = Dt(modelId,fe);
+      const rows = oe(batch);
+      const session = await ge(I,bytes,'webgpu',rows);
+      const padded = He(session,rows);
+      try {
+        await wt(padded,batch,stateDim);
+      } catch (error) {
+        await session.release().catch(() => {});
+        throw error;
+      }
+      sr.set(modelId,'webgpu');
+      return padded;
+    }`,
+  );
+  workerSource = patchWorker(
+    workerSource,
+    'case"newGame":',
+    null,
+    'case"warmModel":await We(t.modelId);return globalThis.kiramekiGpuInfo;case"newGame":',
+  );
+}
+await import(`data:text/javascript;base64,${Buffer.from(workerSource).toString('base64')}`);
 createInterface({ input: process.stdin }).on('line', (line) => {
   if (!line.trim()) return;
   let message;

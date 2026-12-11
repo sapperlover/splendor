@@ -1,0 +1,40 @@
+{
+  "policy_a": {
+    "name": "r36_final_s1024n4_fpu",
+    "kind": "mcts_checkpoint",
+    "checkpoint": "runtime/kirameki_256x4_r36_s1024n4_fpu_20261208/checkpoints/final.pt",
+    "search_backend": "native",
+    "search_config": {
+      "simulations": 4096,
+      "determinizations": 4,
+      "fpu_reduction": 0.3,
+      "c_puct": 1.0,
+      "root_noise_fraction": 0.0,
+      "seed": 20261208
+    }
+  },
+  "policy_b": {
+    "name": "宝神_bga1000-v5",
+    "kind": "kirameki",
+    "kirameki": {
+      "engine_dir": "runtime/kirameki_engine_20261208",
+      "level_id": "bga1000-v5",
+      "backend": "webgpu",
+      "ponder_mode": "disabled",
+      "webgpu_adapter": "NVIDIA"
+    }
+  },
+  "pairs": 2000,
+  "seed_start": 2026120800,
+  "workers": 1,
+  "device": "cuda",
+  "max_completed_turns": 400,
+  "progress_every": 10,
+  "summary_every": 50,
+  "bootstrap_resamples": 2000,
+  "bootstrap_seed": 20261208,
+  "metadata": {
+    "purpose": "large fixed paired panel; website preset 800 simulations / leaf 8 / rootMateProbe 150 ms",
+    "backend_scope": "R36 PyTorch CUDA; Kirameki ONNX WebGPU; search and referee on CPU"
+  }
+}

@@ -1,4 +1,4 @@
-"""Frozen FP32 search inference: eager, projected and compiled tensor paths."""
+"""Frozen search inference: eager, projected, compiled and precision variants."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import importlib
 import math
 import time
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Sequence
 
@@ -24,6 +24,64 @@ from .features import (
     FEATURE_SCHEMA_VERSION, EncodedDecision, EncodedState, collate_encoded_decisions,
     collate_encoded_states, encode_decision, encode_decision_state,
 )
+from .compact_candidates import (
+    CANDIDATE_FEATURE_DIM, canonical_candidate_lut, decode_compact_candidates,
+    encode_compact_candidates, max_compact_candidate_nbytes,
+)
+
+
+_PRECISION_ALIASES = {
+    "float32": "float32", "fp32": "float32",
+    "tf32": "tf32",
+    "bfloat16": "bfloat16", "bf16": "bfloat16",
+    "float16": "float16", "fp16": "float16",
+}
+
+
+def normalize_precision(value: str) -> str:
+    """Canonicalise the documented precision names and short aliases."""
+
+    if not isinstance(value, str):
+        raise ValueError("precision must be a string")
+    try:
+        return _PRECISION_ALIASES[value.strip().lower()]
+    except KeyError as error:
+        raise ValueError(
+            "precision must be float32, tf32, bfloat16 or float16") from error
+
+
+@contextmanager
+def _tf32_enabled():
+    """Temporarily enable TF32 and restore the caller's global backend state."""
+
+    matmul = torch.backends.cuda.matmul
+    cudnn = torch.backends.cudnn
+    conv = getattr(cudnn, "conv", None)
+    use_fp32_precision = (
+        hasattr(matmul, "fp32_precision") and conv is not None
+        and hasattr(conv, "fp32_precision")
+    )
+    if use_fp32_precision:
+        matmul_before = matmul.fp32_precision
+        conv_before = conv.fp32_precision
+    else:
+        matmul_before = matmul.allow_tf32
+        cudnn_before = cudnn.allow_tf32
+    try:
+        if use_fp32_precision:
+            matmul.fp32_precision = "tf32"
+            conv.fp32_precision = "tf32"
+        else:
+            matmul.allow_tf32 = True
+            cudnn.allow_tf32 = True
+        yield
+    finally:
+        if use_fp32_precision:
+            matmul.fp32_precision = matmul_before
+            conv.fp32_precision = conv_before
+        else:
+            matmul.allow_tf32 = matmul_before
+            cudnn.allow_tf32 = cudnn_before
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +101,8 @@ class InferenceConfig:
     compile_failure_policy: str = "fallback"
     native_transport: str = "reused"
     batch_buckets: tuple[int, ...] = ()
+    precision: str = "float32"
+    fused_entity_ops: bool = False
 
     def __post_init__(self) -> None:
         if self.mode not in ("eager", "compiled"):
@@ -68,6 +128,9 @@ class InferenceConfig:
         if self.compile_mode == "native-cudagraph" and (self.mode != "compiled" or
                 not self.batch_buckets or self.native_transport != "reused"):
             raise ValueError("native-cudagraph requires compiled static batches and reused transport")
+        object.__setattr__(self, "precision", normalize_precision(self.precision))
+        if type(self.fused_entity_ops) is not bool:
+            raise ValueError("fused_entity_ops must be bool")
 
     def to_dict(self) -> dict[str, object]:
         result = {
@@ -80,6 +143,10 @@ class InferenceConfig:
         }
         if self.batch_buckets:
             result["batch_buckets"] = list(self.batch_buckets)
+        if self.precision != "float32":
+            result["precision"] = self.precision
+        if self.fused_entity_ops:
+            result["fused_entity_ops"] = True
         return result
 
 
@@ -183,6 +250,7 @@ class CompiledForward:
         failure_policy: str = "fallback",
         stats_sink: "InferenceStats | None" = None,
         batch_buckets: Sequence[int] = (),
+        fused_entity_ops: bool = False,
     ) -> None:
         if failure_policy not in ("fallback", "fail_fast"):
             raise ValueError("compile failure policy must be fallback or fail_fast")
@@ -192,6 +260,7 @@ class CompiledForward:
         self.batch_buckets = tuple(batch_buckets)
         self.compile_mode = compile_mode
         self.failure_policy = failure_policy
+        self.fused_entity_ops = fused_entity_ops
         self.failure_types = _compile_failure_types()
         self.stats = CompileStats(dynamo_baseline=_dynamo_stats())
         self._sink = stats_sink
@@ -348,9 +417,24 @@ class CompiledForward:
         # Give this graph its own code object; ordinary closures share theirs.
         body.__code__ = body.__code__.replace()
         try:
-            options = {"dynamic": False} if self.batch_buckets else {}
-            mode = "default" if self.compile_mode == "native-cudagraph" else self.compile_mode
-            graph = torch.compile(body, mode=mode, **options)
+            if self.fused_entity_ops:
+                from torch._inductor import list_mode_options
+
+                dynamic = False if self.batch_buckets else None
+                mode = "default" if self.compile_mode == "native-cudagraph" else self.compile_mode
+                options = list_mode_options(mode or "default", dynamic)
+                options.update({
+                    "max_autotune_gemm": True,
+                    "epilogue_fusion": True,
+                })
+                compile_options = {"options": options}
+                if self.batch_buckets:
+                    compile_options["dynamic"] = False
+                graph = torch.compile(body, **compile_options)
+            else:
+                options = {"dynamic": False} if self.batch_buckets else {}
+                mode = "default" if self.compile_mode == "native-cudagraph" else self.compile_mode
+                graph = torch.compile(body, mode=mode, **options)
         except self.failure_types as error:
             self._record_failure(name, "construct", error)
             if self.failure_policy == "fail_fast":
@@ -585,6 +669,52 @@ class NativePackedTransfer:
         self._layout: Mapping[str, object] | None = None
         self._views: dict[int, object] = {}
         self._graphs: dict[int, object] = {}
+        self._compact_candidates = False
+        self._compact_float_offset = 0
+        self._compact_mask_offset = 0
+        self._compact_host: torch.Tensor | None = None
+        self._compact_dev: torch.Tensor | None = None
+        self._compact_lut: torch.Tensor | None = None
+        self._compact_counters = {
+            "batches": 0, "logical_rows": 0, "padded_rows": 0,
+            "valid_candidates": 0, "candidate_h2d_bytes": 0,
+            "dense_candidate_h2d_bytes": 0,
+        }
+
+    def enable_compact_candidates(self, *, float_offset: int, mask_offset: int,
+                                  action_dim: int) -> None:
+        """Opt a policy transfer into count-coded candidate H2D.
+
+        The candidate field must be the final field in each packed row.  State
+        fields and all non-candidate masks continue through the existing path.
+        """
+
+        if self.state_only:
+            raise ValueError("compact candidates are policy-only")
+        if action_dim != CANDIDATE_FEATURE_DIM:
+            raise ValueError("compact candidate transport requires the canonical action dimension")
+        candidate_elements = self.width * action_dim
+        if float_offset + candidate_elements != self.float_stride:
+            raise ValueError("candidate features must end the packed float row")
+        if mask_offset + self.width != self.mask_stride:
+            raise ValueError("candidate mask must end the packed mask row")
+        self._compact_float_offset = int(float_offset)
+        self._compact_mask_offset = int(mask_offset)
+        capacity = max_compact_candidate_nbytes(self.capacity, self.width)
+        self._compact_host = torch.empty(capacity, dtype=torch.uint8, pin_memory=True)
+        self._compact_dev = torch.empty(capacity, dtype=torch.uint8, device=self.evaluator.device)
+        self._compact_lut = canonical_candidate_lut(self.evaluator.device)
+        self._compact_candidates = True
+
+    def compact_candidate_stats(self) -> dict[str, int] | None:
+        if not self._compact_candidates:
+            return None
+        result = dict(self._compact_counters)
+        result["bytes_saved"] = (
+            result["dense_candidate_h2d_bytes"] - result["candidate_h2d_bytes"]
+        )
+        result["lut_device_bytes"] = int(self._compact_lut.numel() * self._compact_lut.element_size())
+        return result
 
     def _direct_graph(self, prepared, rows: int) -> bool:
         if (self.evaluator.config.compile_mode != "native-cudagraph" or
@@ -659,6 +789,8 @@ class NativePackedTransfer:
         return cls(feature_schema_version=FEATURE_SCHEMA_VERSION, **values)
 
     def _stage_inputs(self, packed: Mapping[str, object], rows: int) -> float:
+        if self._compact_candidates:
+            return self._stage_inputs_compact(rows)
         started = time.perf_counter()
         padded = self.evaluator.compiled.batch_for(rows) if self.evaluator.compiled is not None else rows
         if padded != rows:
@@ -668,6 +800,61 @@ class NativePackedTransfer:
             self.float_host[:padded * self.float_stride], non_blocking=True)
         self.mask_dev[:padded * self.mask_stride].copy_(
             self.mask_host[:padded * self.mask_stride], non_blocking=True)
+        return time.perf_counter() - started
+
+    def _stage_inputs_compact(self, rows: int) -> float:
+        started = time.perf_counter()
+        padded = self.evaluator.compiled.batch_for(rows) if self.evaluator.compiled is not None else rows
+        float_rows = self.float_host.view(self.capacity, self.float_stride)
+        mask_rows = self.mask_host.view(self.capacity, self.mask_stride)
+        if padded != rows:
+            float_rows[rows:padded].zero_()
+            mask_rows[rows:padded].zero_()
+
+        device_float_rows = self.float_dev.view(self.capacity, self.float_stride)
+        device_mask_rows = self.mask_dev.view(self.capacity, self.mask_stride)
+        device_float_rows[:padded, :self._compact_float_offset].copy_(
+            float_rows[:padded, :self._compact_float_offset], non_blocking=True)
+        device_mask_rows[:padded, :self._compact_mask_offset].copy_(
+            mask_rows[:padded, :self._compact_mask_offset], non_blocking=True)
+
+        candidate_source = np.asarray(np.lib.stride_tricks.as_strided(
+            self.float_staging[self._compact_float_offset:],
+            shape=(rows, self.width, CANDIDATE_FEATURE_DIM),
+            strides=(self.float_stride * 4, CANDIDATE_FEATURE_DIM * 4, 4),
+            writeable=False,
+        ))
+        mask_source = np.asarray(np.lib.stride_tricks.as_strided(
+            self.mask_staging[self._compact_mask_offset:],
+            shape=(rows, self.width),
+            strides=(self.mask_stride, 1),
+            writeable=False,
+        ))
+        payload = encode_compact_candidates(candidate_source, mask_source, out=self._compact_host)
+        device_payload = payload.to(out=self._compact_dev, non_blocking=True)
+        destination = torch.as_strided(
+            self.float_dev,
+            (padded, self.width, CANDIDATE_FEATURE_DIM),
+            (self.float_stride, CANDIDATE_FEATURE_DIM, 1),
+            self._compact_float_offset,
+        )
+        destination_mask = torch.as_strided(
+            self.mask_dev,
+            (padded, self.width),
+            (self.mask_stride, 1),
+            self._compact_mask_offset,
+        )
+        decode_compact_candidates(
+            device_payload, destination, destination_mask, lut=self._compact_lut
+        )
+        self._compact_counters["batches"] += 1
+        self._compact_counters["logical_rows"] += rows
+        self._compact_counters["padded_rows"] += padded
+        self._compact_counters["valid_candidates"] += payload.valid_candidates
+        self._compact_counters["candidate_h2d_bytes"] += payload.nbytes
+        self._compact_counters["dense_candidate_h2d_bytes"] += (
+            padded * self.width * (CANDIDATE_FEATURE_DIM * 4 + 1)
+        )
         return time.perf_counter() - started
 
     def begin_policy_value(self, buffer) -> NativeForwardHandle:
@@ -792,9 +979,26 @@ class FrozenSearchInference:
         if self.device.type == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA search inference requested but CUDA is unavailable")
         self.config = config or InferenceConfig()
+        self.precision = self.config.precision
+        if self.precision != "float32" and self.device.type != "cuda":
+            raise ValueError(f"{self.precision} search inference requires a CUDA device")
+        if self.precision == "tf32":
+            major, _minor = torch.cuda.get_device_capability(self.device)
+            if major < 8:
+                raise RuntimeError("tf32 search inference requires Ampere or newer CUDA")
+        if self.precision == "bfloat16" and not torch.cuda.is_bf16_supported():
+            raise RuntimeError("bfloat16 search inference is not supported by this CUDA device")
         if self.config.compile_mode == "native-cudagraph" and self.device.type != "cuda":
             raise ValueError("native-cudagraph requires a CUDA device")
-        self.model = (copy.deepcopy(model) if model.training else model).to(self.device).eval()
+        configure_precision = self.precision in ("bfloat16", "float16") or self.config.fused_entity_ops
+        if configure_precision and not callable(getattr(model, "configure_inference", None)):
+            raise ValueError(
+                "bfloat16/float16 precision and fused_entity_ops require an entity attention model")
+        self.model = (copy.deepcopy(model) if model.training or configure_precision
+                      else model).to(self.device).eval()
+        if configure_precision:
+            self.model.configure_inference(precision=self.precision,
+                                           fused_entity_ops=self.config.fused_entity_ops)
         self.projection = (
             self.model.build_actor_projection() if self.config.actor_projection else None
         )
@@ -804,7 +1008,8 @@ class FrozenSearchInference:
                             buckets=self.config.candidate_buckets,
                             compile_mode=self.config.compile_mode,
                             failure_policy=self.config.compile_failure_policy,
-                            stats_sink=self.stats, batch_buckets=self.config.batch_buckets)
+                            stats_sink=self.stats, batch_buckets=self.config.batch_buckets,
+                            fused_entity_ops=self.config.fused_entity_ops)
             if self.config.mode == "compiled" else None
         )
         if self.compiled is not None:
@@ -1011,19 +1216,31 @@ class FrozenSearchInference:
             self.stats.compile = self.compiled.stats.to_dict()
 
     def _forward(self, prepared: TorchDecisionBatch) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.compiled is not None:
-            return self.compiled.policy_value(prepared)
-        return self.model._forward_prepared(prepared, projection=self.projection)
+        context = _tf32_enabled() if self.precision == "tf32" else nullcontext()
+        with context:
+            if self.compiled is not None:
+                logits, values = self.compiled.policy_value(prepared)
+            else:
+                logits, values = self.model._forward_prepared(prepared, projection=self.projection)
+            return logits.float(), values.float()
 
     def _forward_policy(self, prepared: TorchDecisionBatch) -> torch.Tensor:
-        if self.compiled is not None:
-            return self.compiled.policy_only(prepared)
-        return self.model._policy_logits_prepared(prepared, projection=self.projection)
+        context = _tf32_enabled() if self.precision == "tf32" else nullcontext()
+        with context:
+            if self.compiled is not None:
+                logits = self.compiled.policy_only(prepared)
+            else:
+                logits = self.model._policy_logits_prepared(prepared, projection=self.projection)
+            return logits.float()
 
     def _forward_value(self, prepared: TorchDecisionBatch | TorchStateBatch) -> torch.Tensor:
-        if self.compiled is not None and isinstance(prepared, TorchStateBatch):
-            return self.compiled.value_only(prepared)
-        return self.model.critic(self.model.encode_state(prepared)).squeeze(-1)
+        context = _tf32_enabled() if self.precision == "tf32" else nullcontext()
+        with context:
+            if self.compiled is not None and isinstance(prepared, TorchStateBatch):
+                values = self.compiled.value_only(prepared)
+            else:
+                values = self.model.critic(self.model.encode_state(prepared)).squeeze(-1)
+            return values.float()
 
     def policy_value(
         self, requests: Sequence[DecisionRequest], *, encoded: Sequence[EncodedDecision] | None = None,

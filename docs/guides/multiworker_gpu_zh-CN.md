@@ -20,8 +20,35 @@ native_cuda_pool 后端使用 spawn 搜索进程和主进程中的唯一冻结 C
 | shared_candidate_width | 每槽预分配的最大候选宽度；超出时显式报容量错误，需在配置中增大 |
 | candidate_buckets | worker 写 shm 的对齐档位；同桶槽段在 owner 中单次 `memcpy`，混桶编译批仍直接合批并在 C++ 中扩宽，超出最大档而不超共享容量时使用共享容量档、eager 推理 |
 | max_batch_wait_ms | owner 见到首批 READY 后等待其它描述符的有限时间 |
+| precision | 默认 `float32`；CUDA owner 可选 `tf32`/`bfloat16`/`float16`（简写 `fp32`/`bf16`/`fp16` 统一为长名） |
+| fused_entity_ops | 仅 EntityAttention 冻结推理可选的 self QKV／cross KV 合并与显式 FFN epilogue 候选，默认 false |
+| leaf_cache_rows | owner 叶输入精确缓存容量，默认 0 禁用；非默认值只允许 `native_cuda_pool` |
+| compact_candidate_transport | 共享 schema 字段，默认 false；仅在 `native_cuda_pool` 允许显式启用 |
 
-所有容量为正整数。shared_candidate_width 至少覆盖最大编译档位。池化后端要求 batch_interface=native、native_transport=reused 和 FP32。active_games_per_worker 是旧后端字段，在新后端不控制并发；示例中设为 1 以免误读。
+所有容量为正整数。shared_candidate_width 至少覆盖最大编译档位。池化后端要求 batch_interface=native、native_transport=reused；推理默认 FP32，精度与融合为显式 opt-in。active_games_per_worker 是旧后端字段，在新后端不控制并发；示例中设为 1 以免误读。
+
+新增字段在默认值时不写入 `to_dict()`/manifest，已有 `precision: float32` 仍按旧格式保留，因此旧 manifest、语义指纹和恢复路径不变；启用项会进入配置与指纹。
+
+`leaf_cache_rows=N>0` 在 owner gather 后、launch 前消费：按推理器/模型、policy/value、候选桶与源宽度、完整有效 FP32 内容及 mask 做精确 key，先识别同批重复，再命中已完成批结果；只把 miss 行压到 staging 前缀进入真实前向，随后按原 logical 行序回填。缓存按 `pipeline_slots` 分 lane，容量在 lane 间拆分，默认 0 时完全旁路。`owner["leaf_cache"]` 记录 logical/unique/physical 行、同批与既有命中、全命中批、graph rows/padding 和字节量；命中数不等于已省掉静态图 batch padding。owner 输出校验、双 lane 与原始 world/simulation 行身份保持不变。
+
+有限验证入口：
+
+```bash
+conda run -n splendor env PYTHONPATH=src python -m pytest -q tests/test_leaf_inference_cache.py
+```
+
+## 精度与EntityAttention算子实验
+
+`precision` 只改变冻结推理副本。`float32` 保持原算子与状态；`tf32` 要求 Ampere 及以上，在每次 owner 前向以及 compile/CUDA Graph 捕获期间临时启用，结束后恢复调用方原值，避免污染其它训练/评测。当前 PyTorch 只使用 `fp32_precision`（matmul 与 cudnn conv）这一套 API，旧版本才回退 `allow_tf32`，不混用两套设置。`bfloat16`/`float16` 要求 EntityAttention 模型：非 CUDA 设备不静默执行，CUDA 能力不足或模型不支持时明确报错。native 输入、staging、输出和回读仍是 FP32；Linear/SDPA 主干走半精度，LayerNorm、最终 policy/value 头、市场关系与masked mean等显式敏感归约保持 FP32。value-only 使用同一 state 编码和同一精度，因此与 policy/value 路径一致。
+
+`fused_entity_ops=true` 在 evaluator 私有副本上把 self-attention 的 query/key/value 权重拼成一次 QKV GEMM，把 cross-attention 的 key/value 拼成一次 KV GEMM；拼接张量不注册为 buffer，原 checkpoint 键、权重和训练状态不变。FFN 使用显式 `Linear -> GELU -> Linear` 形式；compiled 路径用 `torch._inductor.list_mode_options(mode 或 default, dynamic)` 展开 preset，再合并 `max_autotune_gemm` 与 `epilogue_fusion`，只向 `torch.compile` 传 `options` 而不传 `mode`，静态 batch 仍传 `dynamic=false`。default/native-cudagraph 不打开 Inductor 内部 cudagraph，native-cudagraph 仍由项目外部捕获。本实现没有手写 fused kernel；本机 4050 真实短测通过 fused CUDA Graph，但日志明确 SM 不足、未选中 `max_autotune_gemm`，因此 4090 D 上的编译/融合效果仍未验证。相关验证只报告数值等价与编译调用，不把未测得的融合收益写成结论，也不宣称端到端提速。超宽 eager、compiled 和 native-cudagraph 都走同一 evaluator 精度上下文。
+
+有限验证入口：
+
+```bash
+conda run -n splendor env PYTHONPATH=src python -m pytest -q \
+  tests/test_collection_precision.py tests/test_inference_modes.py tests/test_entity_attention.py
+```
 
 任务队列按 game ID 分配，worker 按额度领取；完成后立即补充，不迁移活动中的搜索树。G<A、G<W、A<W 和恢复尾段均裁剪实际启动数及活跃额度。worker 编号、任务领取顺序、物理 batch 不参与随机种子派生。每个 world 的待评估叶仍由原生 SearchJob 的 exported 标记限制为一个。
 

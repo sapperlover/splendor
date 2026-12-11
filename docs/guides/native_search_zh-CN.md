@@ -37,7 +37,7 @@ conda run -n splendor env PYTHONPATH=src python -m pytest -q tests/test_native_s
 
 当前单 owner CUDA 生产配置是 active=500、batch=500，不是旧的 active=8。CPU eager、CUDA compiled 的成本结论及有效范围见 [性能报告](../reports/inference_throughput_zh-CN.md)。pool 配置的容量语义见 [多 worker 指南](multiworker_gpu_zh-CN.md)。这些是可执行预设，不表示所有后端都已经完成多轮长训。
 
-native 要求 `engine_mode=fast`、FP32。CUDA 单 owner 的 `workers=1`；pool 使用独立 `search_workers`，不能用外层 workers 复制 CUDA 模型。
+native 要求 `engine_mode=fast`；推理默认 FP32，CUDA owner 可选 `tf32`、`bfloat16`、`float16`。CUDA 单 owner 的 `workers=1`；pool 使用独立 `search_workers`，不能用外层 workers 复制 CUDA 模型。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -49,13 +49,22 @@ native 要求 `engine_mode=fast`、FP32。CUDA 单 owner 的 `workers=1`；pool 
 | `compile_mode` | PyTorch模式或项目native专用`native-cudagraph`（default编译后捕获固定设备输入，要求静态B/reused）；[实际GPU对照](../reports/entity_attention_execution_speed_zh-CN.md) |
 | `compile_failure_policy` | `fallback` 或 `fail_fast`；必须检查实际 worker_compile，不能仅由配置声称全程 compiled |
 | `native_transport` | `reused` 复用缓冲，或 `packed` 参照传输 |
+| `compact_candidate_transport` | 仅`native_cuda_pool` policy路径可选，默认false；候选特征使用静态schema uint8码和每行计数，state走原路径 |
 | `pipeline_slots` | native CUDA单进程与pool均支持1/2；pool的2是独立owner输入/输出缓冲，与worker `shared_slots`独立 |
+| `precision` | `float32`（默认）、`tf32`、`bfloat16`、`float16`；也接受 `fp32`/`bf16`/`fp16` 简写并统一记录为长名 |
+| `fused_entity_ops` | 仅EntityAttention冻结推理可选的self QKV／cross KV合并和显式FFN epilogue候选；默认false，checkpoint键与训练不变 |
 
 编译图按模型、policy/value入口、candidate宽度和可选静态batch档位隔离Dynamo code object缓存。2026-10-05修复了此前 `functools.partial` 共用PyTorch包装函数缓存、采集后首次评测触发重编译上限的问题；不再用扩大共享 `recompile_limit` 代替隔离，`fail_fast` 仍会明确报告单个图的真实编译失败。事故与恢复命令见[混合训练指南](entity_attention_hybrid_zh-CN.md)。
+
+精度和算子实验只在冻结推理副本上生效，不改变checkpoint权重或训练路径。FP32仍是默认身份；`tf32`要求Ampere及以上，并在每次owner前向、compile和CUDA Graph捕获期间临时启用、随后恢复调用方原有后端状态。当前PyTorch优先只用`fp32_precision`设置matmul与cudnn conv，旧版本才回退`allow_tf32`，不混用两套API；`bfloat16`/`float16`要求EntityAttention，输入输出buffer保持FP32，主要由Linear/SDPA主干使用半精度，LayerNorm、最终policy/value头及市场关系等显式归约保持FP32。不支持的模型、设备能力或选项名明确报错，不静默退回FP32。`fused_entity_ops`把self QKV与cross KV合并为推理期普通张量；compiled路径用`torch._inductor.list_mode_options(mode或default, dynamic)`展开preset，再合并`max_autotune_gemm`与`epilogue_fusion`，只向`torch.compile`传`options`而不传`mode`，静态batch仍传`dynamic=false`。default/native-cudagraph不打开Inductor内部cudagraph，native-cudagraph仍由项目外部捕获。没有手写融合内核，也不把“已请求候选”表述为已证明融合；真实 4050 短测与 4090 D 未验证边界见下方 compact 记录。
 
 ## 整批内存与兼容
 
 `NativeBatch` 直接编码待评估行，保存 `(world, simulation)` 身份并一次性导出；重复/stale 结果明确失败。policy/value-only 分开。`reused` CUDA 输入按 row stride 读取，float 与 mask 各一次 H2D；设备内融合输出后一次 D2H。CPU batch 可使用零拷贝 NumPy 视图。满批、尾批、宽度切换和 value-only 的 mask/padding 必须保持契约。
+
+`compact_candidate_transport=true`只在pool owner启用：transfer创建后按实际layout打开policy候选路径。输入仍是同一个dense staging；若启用leaf cache，先执行cache compaction，再从实际rows编码。state字段和候选以外mask继续按原row stride上送，候选改为`uint16`每行计数加canonical schema的`uint8`列码，设备上从静态FP32 LUT重建到原固定地址并覆盖B/C padding。编码不接受非canonical值，也没有逐批排序回退。owner统计中的`compact_candidate_transport.candidate_h2d_bytes`与实际`dense_candidate_h2d_bytes`只比较候选特征+候选mask这一H2D scope，不代表shared-memory或完整float blob的节省。GPU解码在CUDA Graph replay前于当前stream执行，不捕获进静态图。2026-12-10 本机 RTX 4050 Laptop 真实 GPU 已验证：R36 FP32/eager pool 正常 self-play 2 局 `S2N1`，`checked replay` 2/2 通过；leaf cache 实际 logical 473 行→physical 423 行（16 个 all-hit 批、50 个既有命中行），候选 H2D `3,900,624`→`582,392` B。固定根 fused CUDA Graph 也通过（4 个逻辑重复行→2 个物理行，capture/replay 各 1）；但 4050 日志明确 SM 不足、未选中 `max_autotune_gemm`，所以 4090 D 上效果未验证。上述是正确性与传输计数验证，不宣称端到端提速。
+
+pool 可选 `execution.leaf_cache_rows` 在 owner staging 上做精确有界去重；只有 miss 行进入前向，输出按原行顺序恢复。默认 0 完全旁路，语义、指标和 lane 容量规则见[多 worker 指南](multiworker_gpu_zh-CN.md)。
 
 单 owner reused manifest 使用 `native_gpu_layout=row-stride-v2`；pool 使用自己的 `native_gpu_pool=shared-slots-v1` 协议。恢复校验模型 SHA、配置、规则/特征/RNG/搜索版本，不能续接不兼容半成品。
 

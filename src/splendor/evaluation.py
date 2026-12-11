@@ -341,11 +341,6 @@ class FixedEvaluationConfig:
                 raise ValueError("Kirameki game seeds must be unsigned 32-bit integers")
             if self.execution is not None:
                 raise ValueError("Kirameki evaluation does not support batched GPU execution")
-            if self.device != "cpu":
-                raise ValueError(
-                    "Kirameki evaluation is verified only with CPU local inference; "
-                    "the website engine itself runs on the local WASM CPU backend"
-                )
         if self.execution is not None:
             pooled = self.execution.get("backend") == "native_cuda_pool"
             if pooled:

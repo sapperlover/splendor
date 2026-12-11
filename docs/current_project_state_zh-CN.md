@@ -1,6 +1,6 @@
 # 当前项目状态
 
-2026-12-08，固定配对评测接入本地宝神和宝凰。保留站点 Worker 的搜索与终局斩杀，支持 CPU 多进程、同种子交换先后手和断点恢复。已准备两组 R36 FPU S1024N4 各 2,000 pair 的配置。[对手配置、命令与验证](guides/kirameki_engine_evaluation_zh-CN.md)
+2026-12-08，固定配对评测接入本地宝神和宝凰。保留站点 Worker 的搜索与终局斩杀，支持 CPU 多进程或本方 CUDA 与对手 WebGPU、同种子交换先后手和断点恢复。CPU 和 GPU 模板各提供两组 R36 FPU S1024N4、每组 2,000 pair 的配置。[对手配置、命令与验证](guides/kirameki_engine_evaluation_zh-CN.md)
 
 2026-12-07，后续 256×4 自迭代对照统一从原长跑的 R42 开始前分支，使用 R41 final、当时的 60,000 局池及 S1024N1 切换前的 S256N4 高预算配置。新增 λ=0.6 的自迭代入口。[R42 分支配置与命令](guides/value_outcome_zh-CN.md#后续-2564-自迭代实验的-r42-分支起点)
 

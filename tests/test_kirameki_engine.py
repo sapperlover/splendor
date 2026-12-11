@@ -180,10 +180,26 @@ def test_proven_mate_action_wins_over_normal_search():
 
 
 @pytest.mark.parametrize("level_id", ["bga1000-v5", "phoenix-v1"])
-def test_both_levels_real_one_decision_smoke(level_id: str):
-    settings = _settings(level_id)
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "wasm_cpu",
+        pytest.param(
+            "webgpu",
+            marks=pytest.mark.skipif(
+                __import__("os").environ.get("SPLENDOR_KIRAMEKI_TEST_WEBGPU") != "1",
+                reason="requires Dawn and a physical Vulkan GPU",
+            ),
+        ),
+    ],
+)
+def test_both_levels_real_one_decision_smoke(level_id: str, backend: str):
+    settings = _settings(level_id, backend=backend)
     bridge = KiramekiEngineBridge(settings)
     try:
+        if backend == "webgpu":
+            assert bridge.gpu_info["backend"] == "webgpu"
+            assert bridge.gpu_info["vendor"]
         payload = bridge.new_game(100000, human_seat=0, level_id=level_id)
         # Seat 0 is the local side; let it take a legal action, then let the
         # downloaded website model make exactly one real inference + search.
@@ -196,28 +212,35 @@ def test_both_levels_real_one_decision_smoke(level_id: str):
         bridge.close()
 
 
-def test_kirameki_configuration_is_cpu_only_and_single_engine():
+def test_kirameki_configuration_uses_separate_inference_devices():
     local = SerializablePolicySpec.greedy_checkpoint("local", ROOT / "unused.pt")
     kirameki = SerializablePolicySpec.from_dict(
         {
             "name": "宝神",
             "kind": "kirameki",
-            "kirameki": {
-                "engine_dir": str(ENGINE_DIR),
-                "level_id": "bga1000-v5",
-                "tuning": {"bga1000-v5": {"simulations": 1}},
-            },
+            "kirameki": _settings("bga1000-v5", backend="webgpu", webgpu_adapter="NVIDIA").to_dict(),
         }
     )
     assert kirameki.to_dict()["kind"] == "kirameki"
     assert kirameki.to_dict()["kirameki"]["engine_dir"] == str(ENGINE_DIR.resolve())
 
-    with pytest.raises(ValueError, match="CPU local inference"):
+    config = FixedEvaluationConfig(
+        policy_a=local,
+        policy_b=kirameki,
+        game_seeds=(1,),
+        device="cuda",
+    )
+    serialized = config.to_dict()
+    assert serialized["device"] == "cuda"
+    assert serialized["policy_b"]["kirameki"]["backend"] == "webgpu"
+    assert serialized["policy_b"]["kirameki"]["webgpu_adapter"] == "NVIDIA"
+    with pytest.raises(ValueError, match="parallel evaluation requires CPU inference"):
         FixedEvaluationConfig(
             policy_a=local,
             policy_b=kirameki,
             game_seeds=(1,),
             device="cuda",
+            workers=2,
         )
     with pytest.raises(ValueError, match="batched GPU execution"):
         FixedEvaluationConfig(
@@ -232,6 +255,12 @@ def test_kirameki_configuration_is_cpu_only_and_single_engine():
             policy_b=kirameki,
             game_seeds=(1,),
         )
+
+
+def test_requested_webgpu_fails_when_dawn_is_missing(tmp_path: Path):
+    settings = _settings("bga1000-v5", backend="webgpu", webgpu_package_dir=str(tmp_path))
+    with pytest.raises(RuntimeError, match="Dawn webgpu is missing"):
+        KiramekiEngineBridge(settings)
 
 
 @pytest.mark.skipif(

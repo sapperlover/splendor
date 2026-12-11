@@ -70,7 +70,8 @@ LEVEL_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 SUPPORTED_LEVELS = tuple(LEVEL_PRESETS)
-SUPPORTED_BACKENDS = ("wasm_cpu",)
+SUPPORTED_BACKENDS = ("wasm_cpu", "webgpu")
+DEFAULT_WEBGPU_PACKAGE_DIR = Path("runtime/kirameki_webgpu")
 KIRAMEKI_RULESET = "kirameki-website-worker-v1"
 _ENGINE_IDENTITY_CACHE: dict[tuple[str, str], tuple[tuple[tuple[int, ...], ...], dict[str, Any]]] = {}
 _BRIDGE_CACHE: dict[str, "KiramekiEngineBridge"] = {}
@@ -86,6 +87,8 @@ class KiramekiSettings:
     node_binary: str = "node"
     threads: int = 1
     tuning: Mapping[str, Any] = field(default_factory=dict)
+    webgpu_package_dir: Path = DEFAULT_WEBGPU_PACKAGE_DIR
+    webgpu_adapter: str | None = None
 
     @property
     def preset(self) -> dict[str, Any]:
@@ -118,7 +121,7 @@ class KiramekiSettings:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "schema": "kirameki-engine-policy-v1",
             "backend": self.backend,
             "engine_dir": str(self.engine_dir.resolve()),
@@ -134,6 +137,12 @@ class KiramekiSettings:
             "tuning": json.loads(json.dumps(dict(self.tuning), ensure_ascii=False)),
             "effective_tuning": self.effective_tuning(),
         }
+        if self.backend == "webgpu":
+            result.update(
+                webgpu_package_dir=str(self.webgpu_package_dir.resolve()),
+                webgpu_adapter=self.webgpu_adapter,
+            )
+        return result
 
 
 def settings_from_mapping(value: Mapping[str, Any]) -> KiramekiSettings:
@@ -147,7 +156,15 @@ def settings_from_mapping(value: Mapping[str, Any]) -> KiramekiSettings:
         )
     backend = str(value.get("backend", "wasm_cpu"))
     if backend not in SUPPORTED_BACKENDS:
-        raise ValueError("only the locally verified wasm_cpu backend is supported")
+        raise ValueError(f"unsupported Kirameki backend {backend!r}; choose {', '.join(SUPPORTED_BACKENDS)}")
+    webgpu_adapter = value.get("webgpu_adapter")
+    if webgpu_adapter is not None and (
+        not isinstance(webgpu_adapter, str) or not webgpu_adapter.strip()
+    ):
+        raise ValueError("kirameki webgpu_adapter must be a nonempty string")
+    webgpu_package_dir = value.get("webgpu_package_dir", str(DEFAULT_WEBGPU_PACKAGE_DIR))
+    if not isinstance(webgpu_package_dir, str) or not webgpu_package_dir:
+        raise ValueError("kirameki webgpu_package_dir must be a nonempty path")
     if "ponder_mode" not in value and level_id == "phoenix-v1":
         raise ValueError(
             "phoenix-v1 requires an explicit ponder_mode: use 'disabled' and document "
@@ -187,6 +204,8 @@ def settings_from_mapping(value: Mapping[str, Any]) -> KiramekiSettings:
         node_binary=str(value.get("node_binary", "node")),
         threads=threads,
         tuning=dict(tuning),
+        webgpu_package_dir=Path(webgpu_package_dir).resolve(),
+        webgpu_adapter=webgpu_adapter,
     )
 
 
@@ -308,13 +327,23 @@ def _asset_params(settings: KiramekiSettings) -> dict[str, Any]:
         "ortWasm": _file_url(ort_wasm),
         "gpu": {"wasmParts": []},
     }
+    no_gpu = settings.backend == "wasm_cpu"
+    if not no_gpu:
+        assets["gpu"] = {
+            "js": _file_url(pick(prefix="ort.webgpu.min.", suffix=".mjs")),
+            "mjs": _file_url(pick(prefix="ort-wasm-simd-threaded.asyncify.", suffix=".mjs")),
+            "wasmParts": [
+                _file_url(pick(prefix=f"ort-wasm-simd-threaded.asyncify.part{i}.", suffix=".wasm"))
+                for i in (0, 1)
+            ],
+        }
     return {
         "assets": assets,
         "models": models,
         "threads": settings.threads,
-        "noGpu": True,
+        "noGpu": no_gpu,
         "tuning": settings.effective_tuning(),
-        "bench": {"inference": "wasm"},
+        "bench": {"inference": "wasm" if no_gpu else "webgpu"},
     }
 
 
@@ -327,7 +356,18 @@ class KiramekiEngineBridge:
         environment = dict(os.environ)
         environment.setdefault("OMP_NUM_THREADS", "1")
         self._process = subprocess.Popen(
-            [settings.node_binary, str(host), json.dumps(params, ensure_ascii=False)],
+            [
+                settings.node_binary,
+                str(host),
+                json.dumps(
+                    {
+                        **params,
+                        "webgpuPackageDir": str(settings.webgpu_package_dir.resolve()),
+                        "webgpuAdapter": settings.webgpu_adapter,
+                    },
+                    ensure_ascii=False,
+                ),
+            ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -349,7 +389,18 @@ class KiramekiEngineBridge:
         self._reader.start()
         self._stderr_reader = threading.Thread(target=self._read_stderr, daemon=True)
         self._stderr_reader.start()
-        self.init = self.call({"cmd": "init", **params})
+        self.gpu_info: dict[str, Any] | None = None
+        try:
+            self.init = self.call({"cmd": "init", **params}, timeout=120)
+            if settings.backend == "webgpu":
+                self.gpu_info = self.call(
+                    {"cmd": "warmModel", "modelId": settings.preset["model_id"]}, timeout=120
+                )
+                if self.gpu_info["backend"] != "webgpu":
+                    raise RuntimeError("Kirameki did not initialize WebGPU inference")
+        except BaseException:
+            self.close()
+            raise
 
     def _read_stdout(self) -> None:
         assert self._stdout is not None
@@ -484,20 +535,7 @@ class KiramekiEngineBridge:
 
 
 def _bridge_key(settings: KiramekiSettings) -> str:
-    return json.dumps(
-        {
-            "engine_dir": str(settings.engine_dir),
-            "level_id": settings.level_id,
-            "backend": settings.backend,
-            "ponder_mode": settings.ponder_mode,
-            "ponder_simulations": settings.ponder_simulations,
-            "node_binary": settings.node_binary,
-            "threads": settings.threads,
-            "tuning": settings.effective_tuning(),
-        },
-        sort_keys=True,
-        ensure_ascii=False,
-    )
+    return json.dumps(settings.to_dict(), sort_keys=True, ensure_ascii=False)
 
 
 def shared_bridge(settings: KiramekiSettings) -> KiramekiEngineBridge:
@@ -976,7 +1014,7 @@ def _error_match(
     )
 
 
-def _run_pair(task: _ParallelPairTask) -> ParallelPairResult:
+def _run_pair(task: _ParallelPairTask, device: str) -> ParallelPairResult:
     from .evaluation import (
         ParallelPairResult,
         _append_game_log,
@@ -1004,7 +1042,7 @@ def _run_pair(task: _ParallelPairTask) -> ParallelPairResult:
     failure_dir = Path(task.failure_dir)
     for game_in_pair in (0, 1):
         local_policy = _create_serializable_policy(
-            local_spec, seed=policy_seeds[local_id]
+            local_spec, seed=policy_seeds[local_id], device=device
         )
         match, meta = play_kirameki_game(
             pair_id=task.pair_id,
@@ -1038,6 +1076,8 @@ def _run_pair(task: _ParallelPairTask) -> ParallelPairResult:
             kirameki_stats if local_id == 0 else local_stats,
         )
         record["kirameki"] = {**meta, "engine_identity": identity}
+        if bridge.gpu_info is not None:
+            record["kirameki"]["inference_device"] = bridge.gpu_info
         _append_game_log(task, record)
         records.append(record)
     return ParallelPairResult(
@@ -1074,22 +1114,20 @@ def evaluate_kirameki_pairs(
         )
         for pair_id in missing_ids
     )
-    if not tasks:
-        return {"backend": "kirameki_node_wasm_cpu", "pairs": 0}
-    if config.device != "cpu":
-        raise ValueError("Kirameki evaluation is verified only with CPU local inference")
-    if config.execution is not None:
-        raise ValueError("Kirameki evaluation cannot be combined with batched GPU execution")
+    opponent = config.policy_a if config.policy_a.kind == "kirameki" else config.policy_b
+    settings = settings_from_mapping(opponent.kirameki or {})
     stats = {
-        "backend": "kirameki_node_wasm_cpu",
+        "backend": f"kirameki_node_{settings.backend}",
         "workers": config.workers,
         "local_device": config.device,
         "pairs": len(tasks),
     }
+    if not tasks:
+        return stats
     if config.workers == 1:
         _parallel_worker_init()
         for task in tasks:
-            result = _run_pair(task)
+            result = _run_pair(task, config.device)
             if pair_callback is not None:
                 pair_callback(result)
         return stats
@@ -1099,7 +1137,7 @@ def evaluate_kirameki_pairs(
         initializer=_parallel_worker_init,
     )
     try:
-        futures = [executor.submit(_run_pair, task) for task in tasks]
+        futures = [executor.submit(_run_pair, task, config.device) for task in tasks]
         for future in as_completed(futures):
             result = future.result()
             if pair_callback is not None:

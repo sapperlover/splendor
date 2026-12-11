@@ -35,7 +35,7 @@ from .mcts_policy import MCTSConfig, MCTSSearchJob, PUCTSearchPolicy
 from .opponent_pool import load_frozen_actor_critic_checkpoint
 from .replay import REPLAY_SCHEMA_VERSION, RULESET_ID, to_primitive
 from .rng import RNG_ALGORITHM
-from .search_inference import FrozenSearchInference, InferenceConfig
+from .search_inference import FrozenSearchInference, InferenceConfig, normalize_precision
 from .search_training import SearchBudgetRandomization
 from .selfplay import TemperatureSchedule, derive_seed, label_terminal_values
 from .selfplay_data import (
@@ -177,6 +177,9 @@ class ExecutionConfig:
     shared_slots: int = 2
     shared_candidate_width: int = 256
     batch_buckets: tuple[int, ...] = ()
+    leaf_cache_rows: int = 0
+    compact_candidate_transport: bool = False
+    fused_entity_ops: bool = False
 
     def __post_init__(self) -> None:
         if self.backend not in ("serial_cpu", "batched_cpu", "batched_cuda", "native_cpu", "native_cuda", "native_cuda_pool"):
@@ -205,7 +208,8 @@ class ExecutionConfig:
             raise ValueError("the two-slot pipeline requires a native CUDA backend and native batch interface")
         if self.batch_buckets or self.compile_mode == "native-cudagraph":
             InferenceConfig(mode=self.inference_mode, batch_buckets=self.batch_buckets,
-                            compile_mode=self.compile_mode, native_transport=self.native_transport)
+                            compile_mode=self.compile_mode, native_transport=self.native_transport,
+                            precision=self.precision, fused_entity_ops=self.fused_entity_ops)
             if self.max_batch_size > self.batch_buckets[-1]:
                 raise ValueError("batch_buckets must cover max_batch_size")
         if self.compile_mode == "native-cudagraph" and (self.backend not in
@@ -226,8 +230,18 @@ class ExecutionConfig:
                 raise ValueError("shared_candidate_width must cover candidate_buckets")
         if not math.isfinite(self.max_batch_wait_ms) or self.max_batch_wait_ms < 0:
             raise ValueError("max_batch_wait_ms must be finite and nonnegative")
-        if self.precision != "float32":
-            raise ValueError("only float32 inference is supported")
+        object.__setattr__(self, "precision", normalize_precision(self.precision))
+        if self.precision != "float32" and self.backend not in (
+                "batched_cuda", "native_cuda", "native_cuda_pool"):
+            raise ValueError("tf32/bfloat16/float16 inference requires a CUDA backend")
+        if type(self.fused_entity_ops) is not bool:
+            raise ValueError("fused_entity_ops must be bool")
+        if type(self.leaf_cache_rows) is not int or self.leaf_cache_rows < 0:
+            raise ValueError("leaf_cache_rows must be a nonnegative integer")
+        if type(self.compact_candidate_transport) is not bool:
+            raise ValueError("compact_candidate_transport must be bool")
+        if (self.leaf_cache_rows or self.compact_candidate_transport) and self.backend != "native_cuda_pool":
+            raise ValueError("leaf_cache_rows/compact_candidate_transport require native_cuda_pool")
         if self.backend in ("batched_cuda", "native_cuda"):
             if self.workers != 1:
                 raise ValueError("CUDA inference uses one GPU owner; set execution.workers=1")
@@ -326,6 +340,10 @@ class FastSelfPlayConfig:
                 raw["search_config"].pop(name)
         if not self.execution.batch_buckets:
             raw["execution"].pop("batch_buckets")
+        for name, default in (("leaf_cache_rows", 0), ("compact_candidate_transport", False),
+                              ("fused_entity_ops", False)):
+            if raw["execution"][name] == default:
+                raw["execution"].pop(name)
         if self.execution.backend != "native_cuda_pool":
             for name in ("search_workers", "total_active_games", "local_microbatch",
                          "shared_slots", "shared_candidate_width"):
@@ -855,6 +873,8 @@ def _collect_group(
                 compile_failure_policy=config.execution.compile_failure_policy,
                 native_transport=config.execution.native_transport,
                 batch_buckets=config.execution.batch_buckets,
+                precision=config.execution.precision,
+                fused_entity_ops=config.execution.fused_entity_ops,
             ),
         )
     native = config.execution.backend.startswith("native_")

@@ -25,6 +25,7 @@ import torch
 
 from .native_policy import _default_catalog, _extension, _native_catalog
 from .opponent_pool import load_frozen_actor_critic_checkpoint
+from .features import FEATURE_SCHEMA_VERSION
 from .search_inference import FrozenSearchInference, InferenceConfig
 from .selfplay_fast import (
     FastSelfPlayConfig, _AsyncGameWriter, _GameSession, _TurnLimitReached, _atomic_json,
@@ -479,6 +480,91 @@ class _OutputSink:
         self.output = values
 
 
+def _leaf_cache_rows(execution: Any) -> int:
+    rows = getattr(execution, "leaf_cache_rows", 0)
+    if type(rows) is not int or rows < 0:
+        raise ValueError("execution.leaf_cache_rows must be a nonnegative integer")
+    return rows
+
+
+def _leaf_cache_identity(evaluator: Any, kind: str, bucket: int,
+                         float_stride: int, mask_stride: int) -> str:
+    config = getattr(evaluator, "config", None)
+    return (f"native-leaf-v1:{id(evaluator)}:{id(getattr(evaluator, 'model', None))}:"
+            f"{kind}:{bucket}:{float_stride}:{mask_stride}:"
+            f"{getattr(config, 'mode', None)}:{getattr(config, 'compile_mode', None)}")
+
+
+class _LeafCacheBatchView:
+    """Present only miss rows to a transfer, then scatter outputs back in order."""
+
+    def __init__(self, transfer: Any, layout: Mapping[str, Any], *, rows: int,
+                 logical_rows: int, width: int, state_only: bool,
+                 result_width: int, float_stride: int, mask_stride: int,
+                 leaf_cache: Any, sink: _OutputSink) -> None:
+        self.transfer = transfer
+        self.layout = layout
+        self.rows = rows
+        self.logical_rows = logical_rows
+        self.width = width
+        self.state_only = state_only
+        self.result_width = result_width
+        self.float_stride = float_stride
+        self.mask_stride = mask_stride
+        self.leaf_cache = leaf_cache
+        self.sink = sink
+
+    def row_count(self) -> int:
+        return self.rows
+
+    def padded_width(self) -> int:
+        return 0 if self.state_only else self.width
+
+    def packed(self) -> Mapping[str, Any]:
+        return self.layout
+
+    def arrays(self) -> dict[str, Any]:
+        float_rows = self.transfer.float_staging.reshape(-1, self.float_stride)
+        mask_rows = self.transfer.mask_staging.reshape(-1, self.mask_stride)
+        values: dict[str, Any] = {"feature_schema_version": FEATURE_SCHEMA_VERSION}
+        for name, offset, count, shape in self.layout["float_fields"]:
+            view = float_rows[:self.rows, offset:offset + count]
+            values[name] = view.reshape((self.rows, *shape)) if shape else view.reshape(self.rows)
+        for name, offset, count, shape in self.layout["mask_fields"]:
+            view = mask_rows[:self.rows, offset:offset + count]
+            values[name] = view.reshape((self.rows, *shape)) if shape else view.reshape(self.rows)
+        return values
+
+    def submit_fused(self, fused: np.ndarray) -> None:
+        if self.state_only:
+            raise ValueError("value-only batches take no fused logits")
+        output = np.empty((self.logical_rows, self.result_width), dtype=np.float32)
+        self.leaf_cache.restore_policy_fused(fused, output)
+        self.sink.submit_fused(output)
+
+    def submit(self, logits: np.ndarray | None, values: np.ndarray) -> None:
+        if self.state_only:
+            output = np.empty(self.logical_rows, dtype=np.float32)
+            self.leaf_cache.restore_value(values, output)
+            self.sink.submit(None, output)
+            return
+        assert logits is not None
+        output = np.empty((self.logical_rows, self.result_width), dtype=np.float32)
+        self.leaf_cache.restore_policy_parts(logits, values, output)
+        self.sink.submit_fused(output)
+
+
+class _ImmediateHandle:
+    def done(self) -> bool:
+        return True
+
+    def discard(self) -> None:
+        pass
+
+    def finish(self) -> None:
+        pass
+
+
 def _batch_group(desc: tuple, compiled_width: int) -> tuple[str, Any, bool]:
     """Isolate models and keep wide eager requests out of compiled batches."""
     return desc[4], desc[6], desc[4] == "policy" and desc[5] > compiled_width
@@ -599,7 +685,8 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
                 mode=execution.inference_mode, actor_projection=execution.actor_projection,
                 candidate_buckets=execution.candidate_buckets, compile_mode=execution.compile_mode,
                 compile_failure_policy=execution.compile_failure_policy, native_transport="reused",
-                batch_buckets=execution.batch_buckets))
+                batch_buckets=execution.batch_buckets, precision=execution.precision,
+                fused_entity_ops=execution.fused_entity_ops))
             torch.cuda.reset_peak_memory_stats()
         evaluators = model_evaluators if model_evaluators is not None else {config.round_index: evaluator}
 
@@ -620,6 +707,7 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
         compile_warmup_seconds = (sum(item.warmup_native(execution.candidate_buckets)
                                      for item in evaluators.values())
                                   if benchmark_seconds is not None else 0.0)
+        cache_rows = _leaf_cache_rows(execution)
         transfers = {}
         pending: dict[tuple[int, int, int], dict[str, Any]] = {}
         native = _extension()
@@ -636,6 +724,34 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
         gather_contiguous_parts = gather_widen_parts = 0
         gather_part_widths = Counter()
         batch_padding_positions = 0
+        lane_capacities = (
+            [cache_rows // execution.pipeline_slots +
+             (lane < cache_rows % execution.pipeline_slots)
+             for lane in range(execution.pipeline_slots)] if cache_rows else [])
+        leaf_caches = [native.NativeLeafCache(rows) if rows else None
+                       for rows in lane_capacities]
+        leaf_cache_stats = {
+            "enabled": bool(cache_rows), "capacity_rows": cache_rows,
+            "batches": 0, "all_hit_batches": 0, "logical_rows": 0,
+            "unique_rows": 0, "physical_rows": 0,
+            "same_batch_duplicate_rows": 0, "existing_cache_hit_rows": 0,
+            "graph_rows": 0, "graph_padding_rows": 0,
+            "cached_rows": 0, "cached_key_bytes": 0, "cached_result_bytes": 0,
+            "prepare_seconds": 0.0,
+        }
+        physical_width_hist: dict[str, int] = {}
+
+        def leaf_cache_snapshot() -> dict[str, Any]:
+            snapshot = dict(leaf_cache_stats)
+            snapshot["lane_capacity_rows"] = list(lane_capacities)
+            for cache in leaf_caches:
+                if cache is None:
+                    continue
+                stats = cache.stats()
+                for name in ("cached_rows", "cached_key_bytes", "cached_result_bytes"):
+                    snapshot[name] = snapshot.get(name, 0) + int(stats[name])
+            return snapshot
+
         next_lane = batches_prepared_while_inflight = 0
         overlapped_gather_seconds = 0.0
         width_hist: dict[str, int] = {}
@@ -725,6 +841,9 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
                 data["inference_seconds"] += infer_elapsed
                 data["dispatch_seconds"] += dispatch_elapsed
                 width_hist[str(bucket)] = width_hist.get(str(bucket), 0) + used
+                if job["physical_rows"]:
+                    physical_width_hist[str(bucket)] = (
+                        physical_width_hist.get(str(bucket), 0) + job["physical_rows"])
             except BaseException as error:
                 try:
                     _atomic_json(root / "failures" / "owner.json", {
@@ -770,6 +889,7 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
                         "batches_prepared_while_inflight": batches_prepared_while_inflight,
                         "overlapped_gather_seconds": overlapped_gather_seconds,
                         "inference": inference_stats(),
+                        "leaf_cache": leaf_cache_snapshot(),
                     }
                     start_event.set()
                 if window_start is not None and window_end is None and (
@@ -784,6 +904,7 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
                         "batches_prepared_while_inflight": batches_prepared_while_inflight,
                         "overlapped_gather_seconds": overlapped_gather_seconds,
                         "inference": inference_stats(),
+                        "leaf_cache": leaf_cache_snapshot(),
                     }
                     stop_event.set()
             before_wait = time.perf_counter()
@@ -879,6 +1000,10 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
                     base_mask = next(offset for name, offset, _, _ in layout["mask_fields"]
                                      if name == "candidate_mask")
                     action_dim = candidate_elements // bucket
+                    if execution.compact_candidate_transport:
+                        transfer.enable_compact_candidates(
+                            float_offset=base_float, mask_offset=base_mask,
+                            action_dim=action_dim)
                 cached = (transfer, layout, float_stride, mask_stride, base_float, base_mask, action_dim)
                 transfers[key] = cached
             transfer, layout, float_stride, mask_stride, base_float, base_mask, action_dim = cached
@@ -901,6 +1026,37 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
                     padding_positions += take * (bucket - src_width)
             owner_gather += time.perf_counter() - started_gather
             gather_elapsed = time.perf_counter() - started_gather
+            physical_rows = used
+            leaf_cache = leaf_caches[next_lane] if leaf_caches else None
+            if leaf_cache is not None:
+                row_widths = np.empty(used, dtype=np.int32)
+                row_cursor = 0
+                for _, _, _, _, _, _, take, src_width in parts:
+                    row_widths[row_cursor:row_cursor + take] = src_width
+                    row_cursor += take
+                prepare_started = time.perf_counter()
+                prepared_rows = leaf_cache.prepare(
+                    transfer.float_staging, transfer.mask_staging, row_widths,
+                    used, float_stride, mask_stride, base_float, base_mask,
+                    action_dim, bucket + 1 if kind == "policy" else 1,
+                    _leaf_cache_identity(evaluators[version], kind, bucket,
+                                         float_stride, mask_stride))
+                leaf_cache_stats["prepare_seconds"] += time.perf_counter() - prepare_started
+                physical_rows = int(prepared_rows["miss_rows"])
+                leaf_cache_stats["batches"] += 1
+                leaf_cache_stats["logical_rows"] += int(prepared_rows["logical_rows"])
+                leaf_cache_stats["unique_rows"] += int(prepared_rows["unique_rows"])
+                leaf_cache_stats["physical_rows"] += physical_rows
+                leaf_cache_stats["same_batch_duplicate_rows"] += int(
+                    prepared_rows["same_batch_duplicate_rows"])
+                leaf_cache_stats["existing_cache_hit_rows"] += int(
+                    prepared_rows["existing_cache_hit_rows"])
+                leaf_cache_stats["all_hit_batches"] += int(physical_rows == 0)
+                graph_rows = (next(size for size in execution.batch_buckets
+                                   if physical_rows <= size)
+                              if execution.batch_buckets and physical_rows else physical_rows)
+                leaf_cache_stats["graph_rows"] += graph_rows
+                leaf_cache_stats["graph_padding_rows"] += graph_rows - physical_rows
             if inflight is not None:
                 overlapped_gather_seconds += gather_elapsed
                 batches_prepared_while_inflight += 1
@@ -917,13 +1073,37 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
                         pending[request] = entry
                 sink = _OutputSink(used, layout)
                 infer_started = time.perf_counter()
-                handle = (transfer.begin_value_only(sink) if kind == "value"
-                          else transfer.begin_policy_value(sink))
+                if leaf_cache is not None and physical_rows == 0:
+                    if kind == "value":
+                        output = np.empty(used, dtype=np.float32)
+                        leaf_cache.restore_value(None, output)
+                        sink.submit(None, output)
+                    else:
+                        output = np.empty((used, bucket + 1), dtype=np.float32)
+                        leaf_cache.restore_policy_fused(None, output)
+                        sink.submit_fused(output)
+                    handle = _ImmediateHandle()
+                else:
+                    target = sink
+                    if leaf_cache is not None:
+                        target = _LeafCacheBatchView(
+                            transfer, layout, rows=physical_rows, logical_rows=used,
+                            width=bucket, state_only=kind == "value",
+                            result_width=bucket + 1 if kind == "policy" else 1,
+                            float_stride=float_stride, mask_stride=mask_stride,
+                            leaf_cache=leaf_cache, sink=sink)
+                    handle = (transfer.begin_value_only(target) if kind == "value"
+                              else transfer.begin_policy_value(target))
                 if execution.batch_buckets:
-                    batch_padding_positions += next(size for size in execution.batch_buckets if used <= size) - used
+                    padding_rows = physical_rows
+                    batch_padding_positions += (
+                        (next(size for size in execution.batch_buckets
+                              if padding_rows <= size) - padding_rows)
+                        if padding_rows else 0)
                 inflight = dict(parts=parts, bucket=bucket, used=used,
                                 waited=waited, gather_seconds=gather_elapsed,
                                 handle=handle, sink=sink, lane=next_lane,
+                                physical_rows=physical_rows,
                                 launch_seconds=time.perf_counter() - infer_started)
                 next_lane = (next_lane + 1) % execution.pipeline_slots
                 if execution.pipeline_slots == 1:
@@ -941,6 +1121,16 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
                 except Exception:
                     pass
                 raise
+        compact_transport_stats = None
+        if execution.compact_candidate_transport:
+            compact_candidate_stats: dict[str, int] = {}
+            for transfer, *_ in transfers.values():
+                stats = transfer.compact_candidate_stats()
+                if stats is None:
+                    continue
+                for name, value in stats.items():
+                    compact_candidate_stats[name] = compact_candidate_stats.get(name, 0) + value
+            compact_transport_stats = {"enabled": True, **compact_candidate_stats}
         owner_stats = {
             "requested_search_workers": execution.search_workers, "actual_search_workers": worker_count,
             "requested_active_games": execution.total_active_games,
@@ -960,14 +1150,17 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
             "owner_gather_widen_rows": gather_widen_rows,
             "owner_gather_part_widths": dict(gather_part_widths),
             "owner_dispatch_seconds": owner_dispatch,
+            "compact_candidate_transport": compact_transport_stats,
             "peak_ready_rows": peak_inflight, "padding_positions": padding_positions,
             "batch_padding_positions": batch_padding_positions,
             "width_histogram": width_hist, "batches_waited": batches_waited,
+            "physical_width_histogram": dict(physical_width_hist),
             "batches_full": batches_full, "batch_wait_reasons": wait_reasons,
             "batch_trigger_detail": wait_detail,
             "supply_series": supply_series, "tail_intervals_exclusive": tail_intervals,
             "owner_initialization_seconds": init_done - session_started,
             "inference": inference_stats(),
+            "leaf_cache": leaf_cache_snapshot(),
             "benchmark": ({
                 "compile_warmup_seconds": compile_warmup_seconds,
                 "warmup_seconds": warmup_seconds,
@@ -978,7 +1171,8 @@ def collect(config: FastSelfPlayConfig, root: Path, missing: tuple[int, ...],
                     "dispatch_seconds": owner_dispatch,
                     "wait_input_seconds": owner_wait,
                     "wait_coalesce_seconds": owner_coalesce_wait,
-                    "inference": inference_stats()}},
+                    "inference": inference_stats(),
+                    "leaf_cache": leaf_cache_snapshot()}},
                 "worker_windows": [
                     {"worker_id": item["worker_id"], **item["window"]}
                     for item in sorted(results, key=lambda result: result["worker_id"])
