@@ -255,7 +255,7 @@ def run_census(rows, workers: int, progress_every: int):
         raise ValueError("progress-every must be a positive integer")
     total = empty_bucket()
     splits = {"train": empty_bucket(), "validation": empty_bucket()}
-    rounds = {round_index: empty_bucket() for round_index in WINDOW_ZERO_BASED}
+    rounds = {round_index: empty_bucket() for round_index in sorted({row["round_index"] for row in rows})}
     started = time.monotonic()
     if workers == 1:
         iterator = map(census_game, rows)
@@ -299,7 +299,7 @@ def run_census(rows, workers: int, progress_every: int):
         "workers": workers,
         "seconds": elapsed,
         "scope": (
-            "All 100000 archives decoded once with one loaded training archive per worker; "
+            f"All {len(rows)} archives decoded once with one loaded training archive per worker; "
             "exact compact dictionary/array bytes plus per-array 64-byte alignment upper bounds, "
             "train-only lambda target/mask at 5 bytes per position. No arena, model, optimizer, "
             "GPU, formal labels or training."

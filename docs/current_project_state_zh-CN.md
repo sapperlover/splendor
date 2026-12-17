@@ -1,5 +1,9 @@
 # 当前项目状态
 
+2026-12-17，[R41 实验启动器](guides/r41_iteration_zh-CN.md)支持 P0 采集对照、P1 双塔标定及 P3 固定局面诊断与同权重搜索对战。P0 六轮 C 对 A 得分 50.60%，配对区间跨 50%。P3.2 两组对战区间均跨 50%，P3.3 可用 `scripts/r41_tmux.sh p33` 运行固定轨迹单轮 BCD 标签实验。
+
+2026-12-15，[256×4 模型变体](guides/attention_variants_zh-CN.md)新增上下文结构化 Policy。市场买牌、买保留牌和留牌独立打分，显式计入留牌获得黄金。共享主干实验入口为 `structured` 和 `structured_color_v2`，新版棋力尚未评测。
+
 2026-12-08，固定配对评测接入本地宝神和宝凰。保留站点 Worker 的搜索与终局斩杀，支持 CPU 多进程或本方 CUDA 与对手 WebGPU、同种子交换先后手和断点恢复。CPU 和 GPU 模板各提供两组 R36 FPU S1024N4、每组 2,000 pair 的配置。[对手配置、命令与验证](guides/kirameki_engine_evaluation_zh-CN.md)
 
 2026-12-07，后续 256×4 自迭代对照统一从原长跑的 R42 开始前分支，使用 R41 final、当时的 60,000 局池及 S1024N1 切换前的 S256N4 高预算配置。新增 λ=0.6 的自迭代入口。[R42 分支配置与命令](guides/value_outcome_zh-CN.md#后续-2564-自迭代实验的-r42-分支起点)

@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 from online_256x4_ablation_20261202 import PARENT, ROOT, build_config
 from splendor.alphazero_recording import fsync_directory, read_json, sha256, write_json
-from splendor.random_budget_iteration import Config, check, run
+from splendor.random_budget_iteration import Config, _freeze_collection_search_plan, _round_plan, check, run
 
 
 RUN = "entity_attention_256x4_online_p60k_forever_20261203"
@@ -23,6 +23,9 @@ REPLAY_GAMES = 60000
 STEPS_PER_ROUND = 3000
 EVALUATION_PERIOD = 6
 EVALUATION_PAIRS = 10000
+COLLECTION_CHANGE_FROM_ROUND = 42
+COLLECTION_DETERMINIZATIONS = 1
+COLLECTION_SEARCH_PLAN = {"from_round": 53, "simulations": 4096, "determinizations": 4}
 COLLECTION_BATCH = 768
 COLLECTION_BATCH_BUCKETS = [64, 128, 256, 500, COLLECTION_BATCH]
 
@@ -32,6 +35,12 @@ def collection_batch_config(raw):
         max_batch_size=COLLECTION_BATCH, batch_buckets=COLLECTION_BATCH_BUCKETS,
     )
     return raw
+
+
+def active_config(raw):
+    raw = collection_batch_config(raw)
+    raw["selfplay"]["search_config"]["determinizations"] = COLLECTION_DETERMINIZATIONS
+    return Config.from_dict(raw)
 
 
 def prepare_inputs(directory, published_at):
@@ -95,13 +104,22 @@ def main():
         with TemporaryDirectory(prefix="splendor-256x4-p60k-") as temporary:
             path = Path(temporary)
             raw = read_json(inputs / "config.json") if inputs.is_dir() else prepare_inputs(path, path)
-            _, report = check(Config.from_dict(collection_batch_config(raw)))
+            config = active_config(raw)
+            _, report = check(config)
+            if (OUTPUT / "config.json").is_file():
+                state = read_json(OUTPUT / "state.json")
+                _round_plan(config, OUTPUT, state, COLLECTION_CHANGE_FROM_ROUND, publish=False)
+                _freeze_collection_search_plan(config, OUTPUT, state, COLLECTION_SEARCH_PLAN, publish=False)
             print(json.dumps({
                 "output": str(OUTPUT),
                 "source_pool": read_json((inputs if inputs.is_dir() else path) / "source_pool.json"),
                 "updates_per_round": raw["updates_per_round"],
                 "evaluation_every_rounds": raw["greedy_evaluation_every_rounds"],
                 "evaluation_pairs": raw["greedy_evaluation"]["pairs"],
+                "collection_search_total_simulations": config.selfplay.search_config["simulations"],
+                "collection_search_determinizations": config.selfplay.search_config["determinizations"],
+                "collection_change_from_round": COLLECTION_CHANGE_FROM_ROUND,
+                "collection_search_plan": COLLECTION_SEARCH_PLAN,
                 "collection_batch": raw["selfplay"]["execution"]["max_batch_size"],
                 "collection_batch_buckets": raw["selfplay"]["execution"]["batch_buckets"],
                 **report,
@@ -117,9 +135,9 @@ def main():
                 prepare_inputs(path, inputs)
                 path.rename(inputs)
                 fsync_directory(inputs.parent)
-    # Apply execution tuning at restart, including runs with older frozen inputs.
-    raw = collection_batch_config(read_json(inputs / "config.json"))
-    run(Config.from_dict(raw), OUTPUT, rounds=args.rounds)
+    config = active_config(read_json(inputs / "config.json"))
+    run(config, OUTPUT, rounds=args.rounds, round_plan_from=COLLECTION_CHANGE_FROM_ROUND,
+        collection_search_plan=COLLECTION_SEARCH_PLAN)
 
 
 if __name__ == "__main__":

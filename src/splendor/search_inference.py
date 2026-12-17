@@ -364,15 +364,11 @@ class CompiledForward:
 
     def _policy_only_impl(self, width: int, *tensors) -> torch.Tensor:
         prepared = TorchDecisionBatch(feature_schema_version="", **dict(zip(_POLICY_FIELDS, tensors)))
-        state = self.model.encode_state(prepared)
-        return (
-            self.model._actor_logits(prepared, state) if self.projection is None
-            else self.model._actor_logits_projected(prepared, state, self.projection)
-        )
+        return self.model._policy_logits_prepared(prepared, projection=self.projection)
 
     def _value_only_impl(self, width: int | None, *tensors) -> torch.Tensor:
         prepared = TorchStateBatch(feature_schema_version="", **dict(zip(_STATE_FIELDS, tensors)))
-        return self.model.critic(self.model.encode_state(prepared)).squeeze(-1)
+        return self.model._value_prepared(prepared)
 
     def _tensors(self, batch: object, names: Sequence[str]) -> tuple[torch.Tensor, ...]:
         values = tuple(getattr(batch, name) for name in names)
@@ -1239,7 +1235,7 @@ class FrozenSearchInference:
             if self.compiled is not None and isinstance(prepared, TorchStateBatch):
                 values = self.compiled.value_only(prepared)
             else:
-                values = self.model.critic(self.model.encode_state(prepared)).squeeze(-1)
+                values = self.model._value_prepared(prepared)
             return values.float()
 
     def policy_value(

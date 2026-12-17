@@ -157,6 +157,10 @@ class LearnerConfig:
     validation_batch_size: int = 256
     max_steps_per_round: int | None = None
 
+    @classmethod
+    def from_dict(cls, raw):
+        return DualLearnerConfig(**raw) if "value_learning_rate" in raw else cls(**raw)
+
     def __post_init__(self) -> None:
         if self.device not in ("cpu", "cuda"):
             raise ValueError("learner device must be cpu or cuda")
@@ -185,6 +189,18 @@ class LearnerConfig:
         if self.max_steps_per_round is not None:
             steps = min(steps, self.max_steps_per_round)
         return steps
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DualLearnerConfig(LearnerConfig):
+    """Keep the original learner config and frozen run identity unchanged."""
+    value_learning_rate: float
+
+    def __post_init__(self):
+        LearnerConfig.__post_init__(self)
+        lr = self.value_learning_rate
+        if type(lr) not in (int, float) or not math.isfinite(lr) or lr <= 0:
+            raise ValueError("value_learning_rate must be finite and positive")
 
 
 @dataclass(slots=True)
@@ -351,8 +367,21 @@ class AlphazeroLearner:
         self._compiled_joint_wdl_fn = None
         if self.compile_training:
             self._init_compiled_training()
+        from .entity_attention import EntityAttentionDual
+        self.dual = isinstance(self.model, EntityAttentionDual)
+        if isinstance(config, DualLearnerConfig) and not self.dual:
+            raise ValueError("value_learning_rate requires a dual network")
+        # AdamW moments and step counters are per parameter. Disjoint groups
+        # retain a single atomic checkpoint with independently adjustable rates.
+        params = self.model.parameters()
+        if self.dual:
+            params = [
+                dict(params=model.policy_model.parameters(), branch="policy"),
+                dict(params=model.value_model.parameters(), branch="value",
+                     lr=getattr(config, "value_learning_rate", config.learning_rate)),
+            ]
         self.optimizer = torch.optim.AdamW(
-            self.model.parameters(),
+            params,
             lr=config.learning_rate,
             weight_decay=config.weight_decay,
         )
@@ -363,6 +392,26 @@ class AlphazeroLearner:
         self.round_steps_target = 0
         self.replay_identity: dict[str, Any] = {}
         self.parent_checkpoint: dict[str, Any] = {}
+
+    def _clip_gradients(self, policy_weights, value_weights, outcome_mask=None):
+        if not self.dual:
+            return clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm), {}
+        # AdamW still advances moments and decays weights on a zero gradient.
+        # Skip an unsupervised tower entirely, using the CPU label arrays.
+        if outcome_mask is not None:
+            value_weights = value_weights * outcome_mask
+
+        def clip(group, active):
+            if active:
+                return clip_grad_norm_(group["params"], self.config.max_grad_norm)
+            for parameter in group["params"]:
+                parameter.grad = None
+            return torch.zeros((), device=self.device)
+
+        policy = clip(self.optimizer.param_groups[0], np.any(policy_weights))
+        value = clip(self.optimizer.param_groups[1], self.config.value_loss_weight > 0 and np.any(value_weights))
+        # The maximum preserves the existing "any gradient clipped" indicator.
+        return torch.maximum(policy, value), dict(policy_grad_norm=policy, value_grad_norm=value)
 
     def _init_compiled_training(self) -> None:
         model = self.model
@@ -722,7 +771,8 @@ class AlphazeroLearner:
         total.backward()
         if timing is not None:
             timing.mark("grad_clip")
-        grad_norm_tensor = clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+        grad_norm_tensor, branch_norms = self._clip_gradients(
+            batch.policy_weights, (batch if value_batch is None else value_batch).value_weights)
         if timing is not None:
             timing.mark("scalar_readback")
         names = ("policy_loss", "value_loss", "total_loss", "policy_entropy", "policy_weight_sum",
@@ -733,6 +783,7 @@ class AlphazeroLearner:
         readback_tensors = {
             "_finite_forward": finite.to(dtype=torch.float32),
             "_grad_norm": grad_norm_tensor,
+            **branch_norms,
             **scalar_tensors,
             **(auxiliary_sums or {}),
         }
@@ -860,6 +911,9 @@ class AlphazeroLearner:
             record.update(training_mode="joint_separate_batches",
                           policy_batch_size=policy_batch_size,
                           value_batch_size=value_batch_size)
+        if self.dual:
+            record.update(training_mode="dual", value_learning_rate=self.optimizer.param_groups[1]["lr"],
+                          policy_grad_norm=scalars["policy_grad_norm"], value_grad_norm=scalars["value_grad_norm"])
         ratios = metric_ratios(record)
         record.update({key: ratios[key] for key in ("target_entropy", "policy_kl", "value_zero_mse")})
         return record

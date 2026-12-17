@@ -10,7 +10,7 @@ import torch
 
 from .actor_critic import build_actor_critic, model_config_from_dict
 from .alphazero_recording import read_json, sha256, write_json
-from .alphazero_train import AlphazeroLearner, LearnerConfig
+from .alphazero_train import AlphazeroLearner, DualLearnerConfig, LearnerConfig
 from .offline_objectives import expected_round_game_counts, freeze_history_inputs, run as run_objectives
 from .rng import DeterministicRng
 from .value_auxiliary import ValueAuxiliaryConfig, add_auxiliary_heads
@@ -64,8 +64,14 @@ class ScratchOfflineConfig:
         if self.value_auxiliary is not None:
             ValueAuxiliaryConfig(**self.value_auxiliary)
         model_config_from_dict(self.model_config)
-        if self.model_config.get("architecture") not in ("entity_attention_v1", "entity_set_mlp_v1"):
-            raise ValueError("scratch fitting requires a base entity_attention_v1 or entity_set_mlp_v1 config")
+        architecture = self.model_config.get("architecture")
+        if isinstance(self.learner, DualLearnerConfig) and architecture != "entity_attention_dual_v1":
+            raise ValueError("value_learning_rate requires a dual network")
+        if architecture in ("entity_attention_v2", "entity_attention_dual_v1"):
+            if self.value_auxiliary is not None:
+                raise ValueError("v2 and dual training require no auxiliary heads")
+        elif architecture not in ("entity_attention_v1", "entity_set_mlp_v1"):
+            raise ValueError("scratch fitting requires a base entity attention or entity_set_mlp_v1 config")
         if (type(self.validation_percent_step) is not int or not 0 < self.validation_percent_step <= 100
                 or 100 % self.validation_percent_step):
             raise ValueError("validation_percent_step must be a positive integer divisor of 100")
@@ -73,7 +79,7 @@ class ScratchOfflineConfig:
     @classmethod
     def from_dict(cls, raw):
         values = dict(raw)
-        values["learner"] = LearnerConfig(**values.get("learner", {}))
+        values["learner"] = LearnerConfig.from_dict(values.get("learner", {}))
         return cls(**values)
 
 

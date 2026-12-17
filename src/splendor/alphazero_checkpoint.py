@@ -160,6 +160,7 @@ def save_alphazero_checkpoint(
     replay_identity: Mapping[str, Any],
     sampling_rng_state: RngState,
     metadata: Mapping[str, Any] | None = None,
+    rng_source: AlphazeroCheckpoint | None = None,
 ) -> dict[str, Any]:
     """Write one checkpoint atomically and return its lightweight identity record."""
 
@@ -191,8 +192,8 @@ def save_alphazero_checkpoint(
         "replay_identity": dict(replay_identity),
         "learner_config": dict(learner_config),
         "sampling_rng_state": asdict(sampling_rng_state),
-        "torch_cpu_rng_state": torch.get_rng_state(),
-        "torch_cuda_rng_states": (
+        "torch_cpu_rng_state": torch.get_rng_state() if rng_source is None else rng_source.torch_cpu_rng_state,
+        "torch_cuda_rng_states": list(rng_source.torch_cuda_rng_states) if rng_source is not None else (
             list(torch.cuda.get_rng_state_all()) if torch.cuda.is_available() else []
         ),
         "metadata": dict(metadata or {}),

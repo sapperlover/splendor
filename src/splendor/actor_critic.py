@@ -573,7 +573,9 @@ class ActorCritic(nn.Module):
     ) -> Tensor:
         """Evaluate the critic without encoding candidates or running the actor."""
 
-        prepared = self._prepare(batch)
+        return self._value_prepared(self._prepare(batch))
+
+    def _value_prepared(self, prepared: TorchStateBatch | TorchDecisionBatch) -> Tensor:
         return self.critic(self.encode_state(prepared)).squeeze(-1)
 
     def value_from_state(
@@ -594,7 +596,7 @@ class ActorCritic(nn.Module):
             raise ValueError(
                 "batch feature schema version does not match model configuration"
             )
-        return self.critic(self.encode_state(prepared)).squeeze(-1)
+        return self._value_prepared(prepared)
 
     @staticmethod
     def masked_logits(logits: Tensor, candidate_mask: Tensor) -> Tensor:
@@ -654,6 +656,12 @@ def model_config_from_dict(config: dict[str, Any] | ActorCriticConfig):
     if architecture == "entity_attention_v1":
         from .entity_attention import EntityAttentionConfig
         return EntityAttentionConfig(**values)
+    if architecture == "entity_attention_v2":
+        from .entity_attention import EntityAttentionV2Config
+        return EntityAttentionV2Config(**values)
+    if architecture == "entity_attention_dual_v1":
+        from .entity_attention import EntityAttentionDualConfig
+        return EntityAttentionDualConfig(**values)
     if architecture == "entity_attention_wdl_v1":
         from .value_outcome import EntityAttentionWDLConfig
         return EntityAttentionWDLConfig(**values)
@@ -692,7 +700,10 @@ def build_actor_critic(config: dict[str, Any] | ActorCriticConfig) -> ActorCriti
     if isinstance(parsed, EntitySetMLPConfig):
         return EntitySetMLP(parsed)
     from .entity_attention import (EntityAttention, EntityAttentionAux, EntityAttentionAuxConfig,
+                                   EntityAttentionDual, EntityAttentionDualConfig,
                                    EntityAttentionPolicyValue, EntityAttentionPolicyValueConfig)
+    if isinstance(parsed, EntityAttentionDualConfig):
+        return EntityAttentionDual(parsed)
     if isinstance(parsed, EntityAttentionAuxConfig):
         return EntityAttentionAux(parsed)
     if isinstance(parsed, EntityAttentionPolicyValueConfig):

@@ -1,5 +1,9 @@
 # Splendor 双人 AI
 
+2026-12-17，[R41 实验启动器](docs/guides/r41_iteration_zh-CN.md)支持 P0 采集对照、P1 双塔标定及 P3 固定局面诊断与同权重搜索对战。P0 六轮 C 对 A 得分 50.60%，配对区间跨 50%。P3.2 两组对战区间均跨 50%，P3.3 可用 `scripts/r41_tmux.sh p33` 运行固定轨迹单轮 BCD 标签实验。
+
+2026-12-15，[256×4 模型变体](docs/guides/attention_variants_zh-CN.md)新增上下文结构化 Policy。市场买牌、买保留牌和留牌独立打分，显式计入留牌获得黄金。共享主干实验入口为 `structured` 和 `structured_color_v2`，新版棋力尚未评测。
+
 2026-12-08，新增[宝神和宝凰离线评测](docs/guides/kirameki_engine_evaluation_zh-CN.md)。固定配对评测支持本方 CUDA、宝神和宝凰的 WebGPU 神经网络推理，以及 CPU 并行和恢复。裁判、搜索和终局斩杀由下载的站点引擎执行。
 
 2026-11-30，[云端 4090 D 执行配置](docs/guides/cloud_4090d_zh-CN.md)已同步到在线启动器和评测、离线重训预设。采集 W12，训练 4 worker、12 loader；训练侧使用单块 pinned packed H2D（未回退逐张量 `pin_memory()`），在线轮末 greedy 用 CPU12，独立 greedy 默认 CPU8、GPU eager 作为独立预设。

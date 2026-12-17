@@ -52,7 +52,10 @@ class OutcomeOfflineConfig(MixedBudgetOfflineConfig):
 
     def __post_init__(self):
         super().__post_init__()
-        if self.model_config.get('architecture') != 'entity_attention_v1':
+        if self.model_config.get('architecture') in ('entity_attention_v2', 'entity_attention_dual_v1'):
+            if self.outcome_objective.startswith('wdl_'):
+                raise ValueError('v2 and dual training require scalar outcomes')
+        elif self.model_config.get('architecture') != 'entity_attention_v1':
             raise ValueError('Outcome comparison requires base entity attention')
         if self.outcome_objective not in ('scalar_mc', 'scalar_lambda', 'wdl_mc', 'wdl_lambda'):
             raise ValueError('Unknown outcome objective')
@@ -419,6 +422,7 @@ def _complete_training(output, plan, checkpoint, wall_started, training_sessions
 
 
 def run(config, output, *, prepare_only=False, generate_targets_only=False, max_steps_this_session=None,
+        input_preparer=prepare_inputs,
         profile_steps=0, profile_warmup_steps=20, stop_at_step=None):
     if profile_steps < 0 or profile_warmup_steps < 0:
         raise ValueError('Training profile counts must be nonnegative')
@@ -427,7 +431,7 @@ def run(config, output, *, prepare_only=False, generate_targets_only=False, max_
     output=Path(output);output.mkdir(parents=True,exist_ok=True)
     with (output/'.lock').open('a') as lock, ExitStack() as cleanup:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        index,pool,identity,_,plan=prepare_inputs(config,output)
+        index,pool,identity,_,plan=input_preparer(config,output)
         dataset_digest = read_json(output/'dataset.json')['digest']
         if prepare_only:return plan
         step_limit = plan['steps_target'] if stop_at_step is None else stop_at_step
@@ -608,7 +612,12 @@ def main():
     config=OutcomeOfflineConfig.from_dict(read_json(args.config))
     if args.select_only:
         from .offline_scratch import select_checkpoint
-        print(select_checkpoint(config,args.output,input_preparer=prepare_inputs))
+        selection = select_checkpoint(config, args.output, input_preparer=prepare_inputs)
+        if config.model_config['architecture'] == 'entity_attention_dual_v1':
+            from .attention_variants import export_dual_selection
+            print(export_dual_selection(args.output, selection))
+        else:
+            print(selection)
     else:
         print(run(config,args.output,prepare_only=args.prepare_only,
             generate_targets_only=args.generate_targets_only,max_steps_this_session=args.max_steps_this_session,

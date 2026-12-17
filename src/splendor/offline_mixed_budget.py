@@ -45,7 +45,9 @@ def prepare_sampling(config, output, prepared):
         "value_batch_size": config.learner.batch_size,
         "policy_draw_exposure": draws / policy_positions,
         "value_draw_exposure": draws / len(value),
-        "update": "one joint AdamW update and one global gradient clip per policy/value batch pair",
+        "update": ("independent policy/value AdamW groups and separate gradient clipping"
+                   if config.model_config["architecture"] == "entity_attention_dual_v1"
+                   else "one joint AdamW update and one global gradient clip per policy/value batch pair"),
     }
     write_json(output / "plan.json", plan)
     return index, value, identity, fixed, plan

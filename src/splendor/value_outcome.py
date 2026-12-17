@@ -10,9 +10,8 @@ from dataclasses import asdict, dataclass
 import numpy as np
 import torch
 from torch import nn
-from torch.nn.utils import clip_grad_norm_
 
-from .actor_critic import _packed_to_device, tensorize_state
+from .actor_critic import _packed_to_device, decision_state_batch, tensorize_state
 from .alphazero_train import (AlphazeroLearner, DeferredTrainingRecord, NonFiniteTrainingError,
     _cpu_scalar_sums, _torch_batch, alphazero_loss_sums, label_statistics, metric_ratios)
 from .entity_attention import EntityAttention, EntityAttentionConfig
@@ -199,7 +198,7 @@ class OutcomeLearner(AlphazeroLearner):
             values = probabilities[:, 0]-probabilities[:, 2]
             labels = terminal_one_hot(value_batch.value_targets)
         elif not wdl and not joint_value:
-            values = self._forward_value_from_state(value_batch.decisions)
+            values = self._forward_value_from_state(decision_state_batch(value_batch.decisions))
         if timing is not None:
             timing.mark("value_targets")
         if wdl:
@@ -241,10 +240,12 @@ class OutcomeLearner(AlphazeroLearner):
         total.backward()
         if timing is not None:
             timing.mark("grad_clip")
-        norm_tensor = clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+        norm_tensor, branch_norms = self._clip_gradients(
+            batch.policy_weights, value_batch.value_weights, readback.get("outcome_mask"))
         if timing is not None:
             timing.mark("scalar_readback")
         readback_tensors = dict(
+            **branch_norms,
             _finite_forward=finite_forward.to(dtype=torch.float32),
             _grad_norm=norm_tensor,
             policy_ce_sum=terms.policy_ce_sum,
@@ -321,6 +322,8 @@ class OutcomeLearner(AlphazeroLearner):
                                      outcome_target_source, outcome_teacher_step,
                                      value_objective):
         sums = dict(values)
+        if self.dual:
+            sums["value_learning_rate"] = self.optimizer.param_groups[1]["lr"]
         sums.update(labels)
         sums.update(value_labels)
         ratios = metric_ratios(sums)
@@ -330,7 +333,7 @@ class OutcomeLearner(AlphazeroLearner):
             learning_rate=learning_rate,
             batch_size=policy_batch_size+value_batch_size,
             policy_batch_size=policy_batch_size, value_batch_size=value_batch_size,
-            training_mode='joint_separate_batches',
+            training_mode='dual' if self.dual else 'joint_separate_batches',
             **{metric:sums[metric+'_sum']/sums['outcome_train_weight_sum'] if sums['outcome_train_weight_sum'] else None},
             outcome_train_coverage=sums['outcome_train_weight_sum']/sums['value_weight_sum'],
             outcome_target_source=outcome_target_source,

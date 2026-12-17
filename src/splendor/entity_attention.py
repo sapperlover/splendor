@@ -89,6 +89,9 @@ class EntityAttentionConfig:
     def __post_init__(self) -> None:
         if self.architecture != "entity_attention_v1":
             raise ValueError("EntityAttentionConfig requires entity_attention_v1")
+        self._validate()
+
+    def _validate(self) -> None:
         if self.feature_schema_version != FEATURE_SCHEMA_VERSION:
             raise ValueError("model feature schema mismatch")
         for name in ("hidden", "heads", "layers", "ffn_hidden"):
@@ -100,12 +103,32 @@ class EntityAttentionConfig:
             raise ValueError("market_relations must be boolean")
         if type(self.color_tokens) is not bool:
             raise ValueError("color_tokens must be boolean")
-        if self.value_readout not in ("global", "global_players_market", "global_players_all"):
+        if self.value_readout not in ("global", "global_players_market", "global_players_all") and not (
+                self.architecture == "entity_attention_v2" and self.value_readout == "value_token"):
             raise ValueError("invalid value_readout")
         if self.value_readout == "global_players_all" and not self.color_tokens:
             raise ValueError("global_players_all requires color_tokens")
         if self.dropout != 0:
             raise ValueError("entity_attention_v1 requires dropout0")
+
+
+@dataclass(frozen=True, slots=True)
+class EntityAttentionV2Config(EntityAttentionConfig):
+    """Opt-in features. The v1 dataclass and serialized identities stay unchanged."""
+    architecture: str = "entity_attention_v2"
+    color_v2: bool = False
+    structured_policy: bool | str = False  # True keeps the original residual checkpoint layout.
+
+    def __post_init__(self):
+        if self.architecture != "entity_attention_v2":
+            raise ValueError("expected entity_attention_v2")
+        self._validate()
+        if type(self.color_v2) is not bool:
+            raise ValueError("color_v2 must be boolean")
+        if type(self.structured_policy) is not bool and self.structured_policy != "contextual":
+            raise ValueError("structured_policy must be boolean or 'contextual'")
+        if (self.color_v2 or self.structured_policy) and not self.color_tokens:
+            raise ValueError("color_v2 and structured_policy require color_tokens")
 
 
 class EntityAttentionLayer(nn.Module):
@@ -197,14 +220,15 @@ class EntityBlock(nn.Module):
 
 
 class GlobalValueHead(nn.Module):
-    def __init__(self, hidden: int, outputs: int = 1) -> None:
+    def __init__(self, hidden: int, outputs: int = 1, *, index: int = 0) -> None:
         super().__init__()
+        self.index = index
         self.network = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, hidden),
                                      nn.GELU(), nn.Linear(hidden, outputs))
 
     def forward(self, state: tuple[Tensor, Tensor]) -> Tensor:
         entities, _valid = state
-        return self.network(entities[:, 0].float())
+        return self.network(entities[:, self.index].float())
 
 
 class PlayersMarketValueHead(nn.Module):
@@ -250,6 +274,8 @@ class AllEntitiesValueHead(nn.Module):
 
 
 def _value_head(hidden: int, readout: str, outputs: int = 1) -> nn.Module:
+    if readout == "value_token":
+        return GlobalValueHead(hidden, outputs, index=25)
     if readout == "global":
         return GlobalValueHead(hidden, outputs)
     if readout == "global_players_market":
@@ -259,7 +285,7 @@ def _value_head(hidden: int, readout: str, outputs: int = 1) -> nn.Module:
 
 class EntityAttention(ActorCritic):
     """Same public model API, with one shared state encode and independent action queries."""
-    def __init__(self, config: EntityAttentionConfig | None = None) -> None:
+    def __init__(self, config: EntityAttentionConfig | None = None, *, branch: str = "joint") -> None:
         nn.Module.__init__(self)
         self.config = config or EntityAttentionConfig()
         self._inference_dtype = torch.float32
@@ -323,24 +349,46 @@ class EntityAttention(ActorCritic):
         self.owner_embedding = nn.Embedding(3, hidden)  # none/self/opponent
         self.tier_embedding = nn.Embedding(4, hidden)  # none/market T1/T2/T3
         self.blocks = nn.ModuleList(EntityBlock(self.config) for _ in range(self.config.layers))
-        self.action_encoder = nn.Sequential(nn.Linear(FEATURE_SCHEMA.action_dim, hidden), nn.GELU())
-        self.query_norm = nn.LayerNorm(hidden)
-        self.memory_norm = nn.LayerNorm(hidden)
-        self.cross_attention = EntityAttentionLayer(hidden, self.config.heads)
-        self.actor = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, hidden), nn.GELU(), nn.Linear(hidden, 1))
-        self.critic = _value_head(hidden, self.config.value_readout)
+        if branch not in ("joint", "policy", "value"):
+            raise ValueError("invalid entity attention branch")
+        self.has_actor = branch != "value"
+        self.has_critic = branch != "policy"
+        if self.has_actor:
+            self.action_encoder = nn.Sequential(nn.Linear(FEATURE_SCHEMA.action_dim, hidden), nn.GELU())
+            self.query_norm = nn.LayerNorm(hidden)
+            self.memory_norm = nn.LayerNorm(hidden)
+            self.cross_attention = EntityAttentionLayer(hidden, self.config.heads)
+            self.actor = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, hidden), nn.GELU(), nn.Linear(hidden, 1))
+        if self.has_critic:
+            self.critic = _value_head(hidden, self.config.value_readout)
         if self.config.market_relations:
             self.market_relation_encoder = nn.Linear(len(MARKET_RELATION_FEATURE_NAMES), hidden, bias=False)
+        v2 = isinstance(self.config, EntityAttentionV2Config)
+        self.color_features_v2 = None
+        if v2 and self.config.color_v2:
+            from .color_features import ColorFeaturesV2
+            self.color_features_v2 = ColorFeaturesV2()
         if self.config.color_tokens:
-            self.color_encoder = nn.Sequential(nn.Linear(14, hidden), nn.GELU(), nn.Linear(hidden, hidden))
+            width = 14 + (self.color_features_v2.extra_dim if self.color_features_v2 is not None else 0)
+            self.color_encoder = nn.Sequential(nn.Linear(width, hidden), nn.GELU(), nn.Linear(hidden, hidden))
             self.color_input_norm = nn.LayerNorm(hidden)
             self.color_id_embedding = nn.Embedding(5, hidden)
             self.card_cost_color_proj = nn.Linear(hidden, hidden, bias=False)
             self.card_bonus_color_proj = nn.Linear(hidden, hidden, bias=False)
             self.noble_req_color_proj = nn.Linear(hidden, hidden, bias=False)
-            self.action_take_color_proj = nn.Linear(hidden, hidden, bias=False)
-            self.action_payment_color_proj = nn.Linear(hidden, hidden, bias=False)
-            self.action_return_color_proj = nn.Linear(hidden, hidden, bias=False)
+            if self.has_actor:
+                self.action_take_color_proj = nn.Linear(hidden, hidden, bias=False)
+                self.action_payment_color_proj = nn.Linear(hidden, hidden, bias=False)
+                self.action_return_color_proj = nn.Linear(hidden, hidden, bias=False)
+        self.structured_policy = None
+        if v2 and self.config.structured_policy and self.has_actor:
+            from .structured_policy import ContextualPolicy, StructuredPolicy
+            head = ContextualPolicy if self.config.structured_policy == "contextual" else StructuredPolicy
+            self.structured_policy = head(hidden)
+        self.value_token = None
+        if self.config.value_readout == "value_token":
+            self.value_token = nn.Parameter(torch.empty(1, 1, hidden))
+            nn.init.normal_(self.value_token, std=hidden ** -0.5)
         self.register_buffer("market_token_scales", torch.tensor(
             SCALES.token_by_color[:5], dtype=torch.float32), persistent=False)
         self.register_buffer("market_gold_scale", torch.tensor(
@@ -381,12 +429,17 @@ class EntityAttention(ActorCritic):
         for block in self.blocks:
             block.attention_norm.to(torch.float32)
             block.ffn_norm.to(torch.float32)
-        self.query_norm.to(torch.float32)
-        self.memory_norm.to(torch.float32)
+        if self.has_actor:
+            self.query_norm.float()
+            self.memory_norm.float()
+            self.actor.float()
+            self.cross_attention.configure_inference(fused_entity_ops=fused_entity_ops)
+            if self.structured_policy is not None:
+                self.structured_policy.float()
+        if self.has_critic:
+            self.critic.float()
         if self.config.color_tokens:
             self.color_input_norm.to(torch.float32)
-        self.actor.to(torch.float32)
-        self.critic.to(torch.float32)
         for name in ("score_head", "remaining_turns_head"):
             head = getattr(self, name, None)
             if isinstance(head, nn.Module):
@@ -397,7 +450,6 @@ class EntityAttention(ActorCritic):
         self._fused_entity_ops = fused_entity_ops
         for block in self.blocks:
             block.configure_inference(fused_entity_ops=fused_entity_ops)
-        self.cross_attention.configure_inference(fused_entity_ops=fused_entity_ops)
 
     def shared_encoder_parameters(self):
         """State encoder only; exclude action queries and all prediction heads."""
@@ -409,7 +461,8 @@ class EntityAttention(ActorCritic):
             modules += (self.color_encoder, self.color_input_norm, self.color_id_embedding,
                         self.card_cost_color_proj, self.card_bonus_color_proj,
                         self.noble_req_color_proj)
-        return tuple(parameter for module in modules for parameter in module.parameters())
+        tokens = () if self.value_token is None else (self.value_token,)
+        return tokens + tuple(parameter for module in modules for parameter in module.parameters())
 
     def encode_state(self, batch: TorchDecisionBatch | TorchStateBatch) -> tuple[Tensor, Tensor]:
         global_features = batch.global_features
@@ -470,6 +523,9 @@ class EntityAttention(ActorCritic):
                 opponent_values.transpose(1, 2) / 3.0,
                 noble_values.transpose(1, 2) / 3.0,
             ), dim=-1)
+            if self.color_features_v2 is not None:
+                extra = self.color_features_v2(card_input[:, :market_slots], card_known[:, :market_slots], compute_global)
+                color_features = torch.cat((color_features, extra), dim=-1)
             color_init = self.color_encoder(color_features)
             color_init = color_init + self.color_id_embedding.weight.unsqueeze(0)
             color_init = _layer_norm_inference(self.color_input_norm, color_init)
@@ -506,6 +562,10 @@ class EntityAttention(ActorCritic):
         encoded_nobles = torch.where(noble_valid.unsqueeze(-1), encoded_nobles, 0)
         valid = torch.cat((self._base_valid.expand(batch_size, -1), card_mask[:, :-1], noble_valid, card_mask[:, -1:]), dim=1)
         entities = torch.cat((base, encoded_cards[:, :-1], encoded_nobles, encoded_cards[:, -1:]), dim=1)
+        if self.value_token is not None:
+            # Preserve the 25 original slots and keep colors at the tail.
+            entities = torch.cat((entities, self.value_token.expand(batch_size, -1, -1)), dim=1)
+            valid = torch.cat((valid, valid.new_ones((batch_size, 1))), dim=1)
         if self.config.color_tokens:
             entities = torch.cat((entities, color_init), dim=1)
             valid = torch.cat((valid, valid.new_ones(
@@ -515,9 +575,8 @@ class EntityAttention(ActorCritic):
         return entities, valid
 
     def _actor_logits(self, prepared: TorchDecisionBatch, state: tuple[Tensor, Tensor]) -> Tensor:
-        raw = torch.where(prepared.candidate_mask.unsqueeze(-1), prepared.candidate_features, 0)
-        if raw.dtype != self._inference_dtype:
-            raw = raw.to(self._inference_dtype)
+        masked = torch.where(prepared.candidate_mask.unsqueeze(-1), prepared.candidate_features, 0)
+        raw = masked.to(self._inference_dtype)
         query = self.action_encoder(raw)
         memory, valid = state
         if self.config.color_tokens:
@@ -534,7 +593,14 @@ class EntityAttention(ActorCritic):
         query = query + self.cross_attention(
             _layer_norm_inference(self.query_norm, query),
             _layer_norm_inference(self.memory_norm, memory), valid)
-        return self.actor(query.float()).squeeze(-1).float()
+        logits = self.actor(query.float()).squeeze(-1).float()
+        if self.structured_policy is not None:
+            if self.config.structured_policy == "contextual":
+                # Match original rows before any reduced-precision inference cast.
+                logits = logits + self.structured_policy(masked, memory.float(), prepared)
+            else:
+                logits = logits + self.structured_policy(raw.float(), memory.float())
+        return logits
 
     def build_actor_projection(self):
         raise ValueError("entity_attention_v1 requires actor_projection=false")
@@ -655,6 +721,9 @@ class EntityAttentionPolicyValue(ActorCritic):
     def _actor_logits(self, prepared: TorchDecisionBatch, state):
         return self.policy_model._actor_logits(prepared, state[0])
 
+    def _value_prepared(self, prepared):
+        return self.value_model._value_prepared(prepared)
+
     def configure_inference(self, *, precision: str, fused_entity_ops: bool) -> None:
         for branch in (self.policy_model, self.value_model):
             configure = getattr(branch, "configure_inference", None)
@@ -670,3 +739,34 @@ class EntityAttentionPolicyValue(ActorCritic):
 
     def build_actor_projection(self):
         raise ValueError("policy/value composition requires actor_projection=false")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EntityAttentionDualConfig:
+    policy_branch: dict
+    value_branch: dict
+    architecture: str = "entity_attention_dual_v1"
+    feature_schema_version: str = FEATURE_SCHEMA_VERSION
+
+    def __post_init__(self):
+        from .actor_critic import model_config_from_dict
+        if self.architecture != "entity_attention_dual_v1" or self.feature_schema_version != FEATURE_SCHEMA_VERSION:
+            raise ValueError("invalid dual model architecture or schema")
+        for branch in (self.policy_branch, self.value_branch):
+            if branch.get("architecture") not in ("entity_attention_v1", "entity_attention_v2"):
+                raise ValueError("dual branches require scalar entity attention")
+            model_config_from_dict(branch)
+        if self.value_branch.get("structured_policy"):
+            raise ValueError("structured_policy belongs on the policy branch only")
+
+
+class EntityAttentionDual(EntityAttentionPolicyValue):
+    """Trainable disjoint towers with the same search ABI as frozen composition."""
+
+    def __init__(self, config: EntityAttentionDualConfig):
+        from .actor_critic import model_config_from_dict
+        nn.Module.__init__(self)
+        self.config = config
+        self.policy_model = EntityAttention(model_config_from_dict(config.policy_branch), branch="policy")
+        self.value_model = EntityAttention(model_config_from_dict(config.value_branch), branch="value")
+        self.critic = _SelectValue()

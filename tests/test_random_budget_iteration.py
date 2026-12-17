@@ -647,6 +647,29 @@ def test_round_plan_cannot_change_after_training_starts(tmp_path, monkeypatch):
     assert not (root / "round_plan.json").exists()
 
 
+def test_scheduled_collection_search_changes_only_at_the_round_boundary(tmp_path, monkeypatch):
+    cfg = driver_case(tmp_path, monkeypatch, outcome_lambda=0.8)
+    cfg = replace(cfg, selfplay=replace(cfg.selfplay, budget_randomization={
+        **cfg.selfplay.budget_randomization, "low_determinizations": 1,
+    }))
+    root = tmp_path / "output"
+    plan = {"from_round": 2, "simulations": 64, "determinizations": 4}
+    state = iteration.run(cfg, root, rounds=1, collection_search_plan=plan)
+    assert len(state["completed_rounds"]) == 1
+    frozen = (root / "collection_search_plan.json").read_bytes()
+    with pytest.raises(ValueError, match="requires the frozen collection search plan"):
+        iteration.run(cfg, root, rounds=2)
+    state = iteration.run(cfg, root, rounds=3, collection_search_plan=plan)
+    assert len(state["completed_rounds"]) == 3
+    assert (root / "collection_search_plan.json").read_bytes() == frozen
+    for i, expected in enumerate(((16, 1), (64, 4), (64, 4))):
+        manifest = root / "rounds" / f"round-{i:03d}" / "selfplay" / "manifest.json"
+        config = json.loads(manifest.read_text())["config"]
+        search = config["search_config"]
+        assert (search["simulations"], search["determinizations"]) == expected
+        assert config["budget_randomization"]["low_determinizations"] == 1
+
+
 def test_round_panels_wait_until_the_configured_sixth_round(tmp_path, monkeypatch):
     cfg = driver_case(tmp_path, monkeypatch)
     template = {

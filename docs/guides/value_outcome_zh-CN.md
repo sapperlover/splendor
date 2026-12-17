@@ -6,7 +6,7 @@
 
 在 `splendor.random_budget_iteration` 的配置中设置 `outcome_lambda: 0.8`，启用标量 λ 训练。每一轮先用冻结教师完成采集，再为进入活动回放的 Train 整局从其原始 V3 搜索 W/N 计算标签和掩码。计算规则与下文离线实验相同。高预算访问分布继续监督 policy，低预算局面也参与 value 抽样。留出指标使用真实终局，下轮教师取本轮 final。
 
-每个采集来源保存一份不可变标签。首轮从保留的历史局各自的原搜索记录生成标签，之后仅为新进池的局生成，历史局随回放淘汰退出抽样。带 FPU 的新局按采集时记录的 W/N 计算。另一个 checkpoint 也可以作为任意新分支起点，配置需提供原始 V3 数据及无辅助头的标量 `entity_attention_v1`。省略 `outcome_lambda` 或设为 `null` 使用终局 MC。
+每个采集来源保存一份不可变标签。首轮从保留的历史局各自的原搜索记录生成标签，之后仅为新进池的局生成，历史局随回放淘汰退出抽样。带 FPU 的新局按采集时记录的 W/N 计算。另一个训练 checkpoint 也可以作为新分支起点，配置需提供原始 V3 数据及无辅助头的标量 `entity_attention_v1`、`entity_attention_v2` 或 `entity_attention_dual_v1`。省略 `outcome_lambda` 或设为 `null` 使用终局 MC。新模型的拆分与续训见[256×4 模型变体](attention_variants_zh-CN.md)。
 
 - `lambda_targets/<来源>/manifest.json` 记录教师 SHA、采集搜索配置、训练局索引和两个 `.npy` 的 SHA。原局档案是标签来源，旧 V3 省略的 `fpu_reduction` 按关闭解释。
 - `rounds/round-NNN/lambda_targets.json` 固定活动 Train 池和标签文件，记录整体及各来源覆盖率。训练 checkpoint 绑定该清单摘要，恢复时核对并复用原标签。逐步 `lambda_train_mse` 是实际 value 训练目标误差，`value_loss` 仍记录真实终局误差。

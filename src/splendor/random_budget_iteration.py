@@ -11,7 +11,7 @@ import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -21,7 +21,7 @@ from .alphazero_checkpoint import load_alphazero_checkpoint, publish_final_check
 from .alphazero_loop import LoopSeeds, SelfPlaySection
 from .alphazero_recording import read_json, sha256, source_identity, write_json
 from .alphazero_replay import PositionPool, ReplayRun, build_replay_index
-from .alphazero_train import AlphazeroLearner, DrawnBatch, LearnerConfig, run_training_round
+from .alphazero_train import AlphazeroLearner, DrawnBatch, DualLearnerConfig, LearnerConfig, run_training_round
 from .compact_game_cache import CompactGameCache
 from .continuation_auxiliary import ContinuationAuxiliaryConfig, continuation_config_identity
 from .fixed_holdout import check_disjoint, read_manifest
@@ -137,7 +137,7 @@ class Config:
         if values.pop("protocol", None) != PROTOCOL:
             raise ValueError("random budget iteration protocol mismatch")
         values["selfplay"] = SelfPlaySection(**values["selfplay"])
-        values["learner"] = LearnerConfig(**values["learner"])
+        values["learner"] = LearnerConfig.from_dict(values["learner"])
         values["seeds"] = LoopSeeds(**values["seeds"])
         values["validation_steps"] = tuple(values.get("validation_steps", (0, 100, 250, 500, 1000)))
         for field in ("greedy_evaluation", "search_evaluation"):
@@ -207,8 +207,12 @@ def check(config):
         if (stat.st_size, stat.st_mtime_ns) != (game["size"], game["mtime_ns"]):
             raise ValueError(f"historical archive changed: {game['path']}")
     payload = load_alphazero_checkpoint(config.initial_checkpoint["path"])
+    if (isinstance(config.learner, DualLearnerConfig)
+            and payload.model_config.get("architecture") != "entity_attention_dual_v1"):
+        raise ValueError("value_learning_rate requires a dual network")
     if config.continuation_auxiliary is None:
-        if payload.model_config.get("architecture") != "entity_attention_v1":
+        if payload.model_config.get("architecture") not in (
+                "entity_attention_v1", "entity_attention_v2", "entity_attention_dual_v1"):
             raise ValueError("this branch requires the model without auxiliary heads")
     else:
         auxiliary = ContinuationAuxiliaryConfig(**config.continuation_auxiliary)
@@ -403,12 +407,13 @@ def draw_batch(old_policy, new_policy, value, rng, batch_size, step, new_games, 
 
 def start_learner(teacher, config, identity, data_round, learner_type):
     payload = load_alphazero_checkpoint(teacher["path"])
-    learner = learner_type.resume(teacher["path"], LearnerConfig(**payload.learner_config),
+    learner = learner_type.resume(teacher["path"], LearnerConfig.from_dict(payload.learner_config),
         replay_identity=payload.replay_identity, round_index=payload.round_index,
         round_steps_target=payload.round_steps_target)
     learner.config = config.learner
     for group in learner.optimizer.param_groups:
-        group["lr"] = config.learner.learning_rate
+        group["lr"] = (getattr(config.learner, "value_learning_rate", config.learner.learning_rate)
+                       if group.get("branch") == "value" else config.learner.learning_rate)
     learner.round_index, learner.round_train_step = data_round + 1, 0
     learner.round_steps_target = config.updates_per_round
     learner.replay_identity, learner.parent_checkpoint = identity, teacher
@@ -508,7 +513,7 @@ def collection_request(config, teacher, iteration):
 
 
 def _round_plan(config, output, state, from_round, *, publish):
-    """Allow a declared training and search-panel change before that round's first checkpoint."""
+    """Allow a declared configuration change at an uncommitted round boundary."""
     frozen = output / "config.json"
     original = read_json(frozen)
     requested = config.to_dict()
@@ -528,11 +533,17 @@ def _round_plan(config, output, state, from_round, *, publish):
     for field in ROUND_PLAN_FIELDS:
         previous.pop(field, None)
         updated.pop(field, None)
+    old_worlds = previous["selfplay"]["search_config"].pop("determinizations", None)
+    new_worlds = updated["selfplay"]["search_config"].pop("determinizations", None)
     if previous != updated or any(original.get(k) != requested.get(k) for k in ("fixed_holdout", "six_round_holdout")):
-        raise ValueError("the round plan may only change training steps, validation steps, and search evaluation")
+        raise ValueError(
+            "the round plan may only change self-play determinizations, training steps, validation steps, and search evaluation"
+        )
     if len(state["completed_rounds"]) + 1 != from_round:
         raise ValueError("the round plan must start at the next uncommitted round")
     stage = output / "rounds" / f"round-{from_round-1:03d}"
+    if old_worlds != new_worlds and any((stage / name).exists() for name in ("collection_config.json", "selfplay")):
+        raise ValueError("self-play determinizations cannot change after collection for that round has started")
     if any((stage / name).exists() for name in ("checkpoints", "training_metrics.jsonl", "search.json", "search.json.games")):
         raise ValueError("the round plan cannot change after training for that round has started")
     if publish:
@@ -540,8 +551,46 @@ def _round_plan(config, output, state, from_round, *, publish):
     return from_round, tuple(original["validation_steps"])
 
 
+def _config_for_collection_search(config, plan):
+    search = config.selfplay.search_config | {
+        "simulations": plan["simulations"], "determinizations": plan["determinizations"],
+    }
+    return replace(config, selfplay=replace(config.selfplay, search_config=search))
+
+
+def _freeze_collection_search_plan(config, output, state, plan, *, publish):
+    """Schedule a search budget change without revising any started collection."""
+    path = output / "collection_search_plan.json"
+    if plan is None:
+        if path.exists():
+            raise ValueError("resume requires the frozen collection search plan")
+        return
+    from_round = plan["from_round"]
+    if type(from_round) is not int or from_round <= 0:
+        raise ValueError("collection search plan requires a positive starting round")
+    planned_config = _config_for_collection_search(config, plan)
+    FastSelfPlayConfig.from_dict(collection_request(
+        planned_config, config.initial_checkpoint, from_round - 1))
+    frozen = {
+        "from_round": from_round,
+        "simulations": plan["simulations"],
+        "determinizations": plan["determinizations"],
+        "base_algorithm_digest": _digest(_algorithm_config(config.to_dict())),
+    }
+    if path.exists():
+        if read_json(path) != frozen:
+            raise ValueError("resume requires the frozen collection search plan")
+        return
+    stage = output / "rounds" / f"round-{from_round-1:03d}"
+    if len(state["completed_rounds"]) >= from_round or stage.exists():
+        raise ValueError("collection search plan must be scheduled before that round starts")
+    if publish:
+        write_json(path, frozen)
+
+
 def run(config, output, *, rounds=None, max_steps_this_session=None, config_path=None,
-        round_plan_from=None, execution_overrides=None, first_collection_source=None):
+        round_plan_from=None, execution_overrides=None, first_collection_source=None,
+        collection_search_plan=None):
     original, preflight = check(config)
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -553,10 +602,11 @@ def run(config, output, *, rounds=None, max_steps_this_session=None, config_path
             imported = reuse_committed_collection(requested, Path(first_collection_source), first_collection)
             _emit("first_collection_reused", games=imported, source=str(first_collection_source))
         return _run(config, output, original, preflight, rounds, max_steps_this_session, config_path,
-                    round_plan_from, execution_overrides or {})
+                    round_plan_from, execution_overrides or {}, collection_search_plan)
 
 
-def _run(config, output, original, preflight, rounds, budget, config_path, round_plan_from, execution_overrides):
+def _run(config, output, original, preflight, rounds, budget, config_path, round_plan_from,
+         execution_overrides, collection_search_plan):
     torch.set_num_threads(1)
     frozen, state_path = output / "config.json", output / "state.json"
     if frozen.exists():
@@ -568,6 +618,7 @@ def _run(config, output, original, preflight, rounds, budget, config_path, round
                  else {"completed_rounds": [], "latest_checkpoint": config.initial_checkpoint})
         write_json(state_path, state)
     revision = _round_plan(config, output, state, round_plan_from, publish=True)
+    _freeze_collection_search_plan(config, output, state, collection_search_plan, publish=True)
     session = uuid.uuid4().hex
     write_json(output / "source" / session / "identity.json",
                source_identity(Path.cwd(), output / "source" / session)
@@ -592,6 +643,7 @@ def _run(config, output, original, preflight, rounds, budget, config_path, round
             config, output, original, state, state_path, revision, session,
             original_keys, eligibility_cache, auxiliary, learner_type, cache,
             retained_arena, holdout_schedule, rounds, budget, config_path, execution_overrides,
+            collection_search_plan,
         )
     finally:
         if retained_arena[0] is not None:
@@ -636,6 +688,8 @@ def _collect_round(config, stage, teacher, r, data_round):
             index = make_index(saved_index, config.cache_bytes)
             return [game.to_dict() | stamps[game.key] for game in index.games]
     _emit("collect_start", iteration=r+1, games=config.new_games_per_round,
+          search_simulations=collection_config.search_config.simulations,
+          search_determinizations=collection_config.search_config.determinizations,
           execution={name: getattr(collection_config.execution, name) for name in COLLECTION_TUNING_FIELDS})
     devices = list(range(torch.cuda.device_count())) if config.learner.device == "cuda" else []
     verified = VerifiedCollection()
@@ -749,6 +803,17 @@ def _train_round(config, output, stage, teacher, r, data_round, original, origin
             raise ValueError("previous replay snapshot changed")
         previous = read_json(Path(prior["path"]))["games"]
     active, removed = retain_games(previous, new_records, original_keys, config, data_round)
+    return _train_active_pool(
+        config, output / "lambda_targets", stage, teacher, r, data_round, active, removed,
+        original_keys, eligibility_cache, auxiliary, learner_type, cache, retained_arena,
+        holdout_schedule, fixed_holdout, completed_rounds, budget, session)
+
+
+def _train_active_pool(config, lambda_root, stage, teacher, r, data_round, active, removed,
+                       original_keys, eligibility_cache, auxiliary, learner_type, cache,
+                       retained_arena, holdout_schedule, fixed_holdout, completed_rounds,
+                       budget, session, *, collection_teacher=None, policy_overlay=None):
+    """Train without collecting. A fork may have a different optimizer parent from the archive teacher."""
     if fixed_holdout is not None:
         check_disjoint(fixed_holdout.manifest, active)
     for game in active:
@@ -770,7 +835,8 @@ def _train_round(config, output, stage, teacher, r, data_round, original, origin
     new_policy = PolicyPool(new, cache, eligibility_cache=eligibility_cache)
     value = PositionPool(train_games, cache, "value-all-budgets")
     new_games = sum(_key(g) not in original_keys for g in active)
-    snapshot = {"games": active, "evicted_games": removed, "teacher": teacher,
+    snapshot = {"games": active, "evicted_games": removed,
+        "teacher": teacher if collection_teacher is None else collection_teacher,
         "historical_games": len(active)-new_games, "new_games": new_games,
         "policy_new_fraction": new_games/len(active),
         "policy_positions": {"historical": len(old_policy), "new": len(new_policy)},
@@ -793,13 +859,19 @@ def _train_round(config, output, stage, teacher, r, data_round, original, origin
                 if sha256(previous_path) != previous_targets["sha256"]:
                     raise ValueError("Previous round λ manifest changed")
                 previous_sources = {row["path"]: row["sha256"] for row in read_json(previous_path)["sources"]}
-        archive_targets, target_manifest = prepare_round_targets(output / "lambda_targets", target_path,
+        archive_targets, target_manifest = prepare_round_targets(lambda_root, target_path,
             snapshot, lam=config.outcome_lambda, collection_round=data_round,
             previous_sources=previous_sources, workers=config.validation_workers)
         _emit("lambda_targets_ready", iteration=r+1, positions=target_manifest["positions"],
               eligible_positions=target_manifest["eligible_positions"],
               target_coverage=target_manifest["target_coverage"])
     identity = _training_replay_identity(snapshot, auxiliary, target_manifest)
+    if policy_overlay is not None:
+        # Keep the archive snapshot and lambda sources intact. Bind the actual
+        # policy labels to this learner and its resume/usage records separately.
+        overlay_digest, overlay_games = policy_overlay(index)
+        identity.update(policy_overlay=overlay_digest,
+                        digest=_digest([identity["digest"], overlay_digest]))
     checkpoints = stage / "checkpoints"
     saved = sorted(checkpoints.glob("step-*.pt"))
     if saved or (checkpoints / "initial.pt").exists():
@@ -879,6 +951,8 @@ def _train_round(config, output, stage, teacher, r, data_round, original, origin
                 reuse_cached=True,
                 retained_arena=previous_arena,
                 loader_workers=loader_workers)
+            if policy_overlay is not None and prefetch.reused_games != overlay_games:
+                raise ValueError("shared prefetch did not retain the exact policy overlay")
             prefetch_info = {
                 "workers": config.training_workers,
                 "loader_worker_pids": list(prefetch.loader_worker_pids),
@@ -960,6 +1034,7 @@ def _run_rounds(
     config, output, original, state, state_path, revision, session,
     original_keys, eligibility_cache, auxiliary, learner_type, cache,
     retained_arena, holdout_schedule, rounds, budget, config_path, execution_overrides,
+    collection_search_plan=None,
 ):
     while rounds is None or len(state["completed_rounds"]) < rounds:
         if budget is not None and budget <= 0:
@@ -978,14 +1053,17 @@ def _run_rounds(
             retained_arena[0].close()
             retained_arena[0] = None
         fixed_holdout = holdout_schedule.for_iteration(r+1) if holdout_schedule is not None else None
-        write_json(output / "source" / session / f"config-iteration-{r+1:03d}.json", config.to_dict())
+        round_config = config
+        if collection_search_plan is not None and r+1 >= collection_search_plan["from_round"]:
+            round_config = _config_for_collection_search(config, collection_search_plan)
+        write_json(output / "source" / session / f"config-iteration-{r+1:03d}.json", round_config.to_dict())
         data_round = config.last_round + r
         stage = output / "rounds" / f"round-{r:03d}"
         teacher = state["latest_checkpoint"]
-        artifacts = _resume_completed_training(stage, config, teacher, data_round, auxiliary)
+        artifacts = _resume_completed_training(stage, round_config, teacher, data_round, auxiliary)
         if artifacts is None:
             artifacts, steps = _train_round(
-                config, output, stage, teacher, r, data_round, original, original_keys,
+                round_config, output, stage, teacher, r, data_round, original, original_keys,
                 eligibility_cache, auxiliary, learner_type, cache, retained_arena,
                 holdout_schedule, fixed_holdout, state["completed_rounds"], budget, session,
             )

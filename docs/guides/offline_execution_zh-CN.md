@@ -1,5 +1,7 @@
 # 离线训练执行默认配置
 
+2026-12-14，使用已有归档搜索 λ 配置生成[256×4 双网络、结构化 Policy、颜色 V2 和 Value Token 对照](attention_variants_zh-CN.md)，保留原池的容量设置。双网络可在训练完成后按完整留出分别选取两个分支。
+
 2026-11-24存储更新：[旧104k训练部分与近期普通模型／冷日志已外置](../../artifacts/repository_archive_20261124/README.md)。旧104k的93537个Train需从本批恢复后才能复训／续跑，10463个validation继续在本机。MC／λ的完整验证节点、最优点及恢复点保留；未完成MC和旧104k低学习率主日志保留。近期60k和最新λ在线输入不受影响。本页参数与命令不变，运行前先满足数据恢复条件。
 
 2026-10-27执行结果更新：采用本页优化发布的104k仅policy、双辅助及44k仅value均已完成训练、选点和原两组评测，后续policy＋得分、无辅助也已完成；见[完成汇总](../reports/auxiliary_offline_results_20261027_zh-CN.md)。下文“本次未启动”指2026-10-24发布时点，恢复命令不变。
@@ -18,6 +20,19 @@
 以上worker默认覆盖当前源码的`offline_train`、`offline_objectives`、`offline_scratch`、`offline_mixed_budget`、`offline_early_stopping`、`offline_finetune`、`offline_continuation`。支持普通共享batch、高预算policy／全预算value分离batch、PSW、旧终局辅助和continuation辅助。`training_workers=0`显式选择原串行供数，适合小型工程验证；不自动降级。流式统计与已接入的传输优化是公共训练器内建行为，无需再设开关。
 
 当前工作区训练在解码或预取 worker 异常退出时会报告阶段与 PID，并回收进程及共享映射。恢复沿用该实验的 checkpoint 和启动入口。已冻结的历史发布以各自源码为准。
+
+## 256×4 颜色 token 对照
+
+[启动器](../../scripts/run_256x4_color_ablation_20261211.py) 使用 `p60k_forever` 的 R32–R41 共 100,000 局，保留原有整局 train/validation 划分。三组均从随机权重和全新 AdamW 开始，依次使用原 relations、颜色 token 加旧价值头、颜色 token 加全实体价值头。R31 final 是三组共同的评测基准。
+
+训练复用此前 100k 的高预算 policy、全预算 value、归档搜索 λ=0.8 和学习率 `1e-4` 配方，每组固定 200,000 步，batch 256，4 个只读共享预取 worker。三个组共用缓存容量核算和同一份归档 λ 标签。每 10,000 步跑完整留出，按 policy KL 加终局 MSE 选 best。每组随即用 best 对 R31 各跑 10,000 pair 的 greedy 和双方 FPU S128N1，每方每世界 128 次、1 个世界、总 128 次。各组沿用同一开局种子，pair 内交换先后手。
+
+```bash
+conda run --no-capture-output -n splendor env PYTHONPATH=src python -u \
+  scripts/run_256x4_color_ablation_20261211.py
+```
+
+使用同一 Git 发布和命令续跑。默认输出在 `runs/color_ablation_r32_r41_20261211/`，各组 `progress.json`、`selection.json` 和 `evaluation/` 分别记录进度、best 和配对结果。可用 `--prepare-only` 在 CPU 先冻结池和标签。
 
 ## 可选训练编译
 
