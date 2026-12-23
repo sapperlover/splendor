@@ -300,3 +300,85 @@ def test_full_low_budget_pair_against_boshen(tmp_path: Path):
         assert all(result.winner_id in (0, 1) for result in results)
     finally:
         bridge.close()
+
+
+def _panel(name):
+    return json.loads((ROOT / "configs/kirameki" / f"batch_{name}_2000pairs.json").read_text())
+
+
+def test_batch_panel_contract():
+    for name in ("boshen_greedy", "phoenix_greedy", "boshen_s800n1"):
+        config = FixedEvaluationConfig.from_dict(_panel(name))
+        assert len(config.game_seeds) == 2000
+        assert FixedEvaluationConfig.from_dict(config.to_dict()).to_dict() == config.to_dict()
+        settings = settings_from_mapping(config.policy_b.kirameki)
+        play = settings.effective_tuning()[settings.level_id]
+        assert play["mateProbeMs"] == 0 and play["ponder"] is False
+        if name.endswith("_greedy"):
+            assert settings.effective_simulations() == 0
+        else:
+            assert settings.effective_simulations() == 800
+            assert play["leafBatch"] == 8
+
+    bad = _panel("boshen_s800n1")
+    bad["policy_a"]["search_config"]["simulations"] = 400
+    with pytest.raises(ValueError, match="equal native"):
+        FixedEvaluationConfig.from_dict(bad)
+    with pytest.raises(ValueError, match="bga1000-v5"):
+        _settings("phoenix-v1", mode="turn_search")
+    with pytest.raises(ValueError, match="cannot override"):
+        _settings("bga1000-v5", mode="turn_search", tuning={"bga1000-v5": {"mateProbeMs": 1}})
+    with pytest.raises(ValueError, match="cannot override"):
+        _settings("bga1000-v5", mode="turn_search", tuning={"bga1000-v5": {"leafBatch": 64}})
+    with pytest.raises(ValueError, match="ponder disabled"):
+        _settings("bga1000-v5", mode="greedy", ponder_mode="fixed_simulations", ponder_simulations=2)
+
+
+@pytest.mark.parametrize("level", ["bga1000-v5", "phoenix-v1"])
+def test_real_greedy_batch_is_root_only_and_matches_single(level):
+    bridge = KiramekiEngineBridge(_settings(level, mode="greedy", tuning={}))
+    try:
+        def play(slots):
+            bridge.call({"cmd": "batchStep", "items": [
+                {"slot": slot, "seed": seed, "seat": 1} for slot, seed in slots
+            ]})
+            return bridge.call({"cmd": "batchStep", "items": [{"slot": i} for i, _ in slots]})
+
+        both = play([(0, 7), (1, 21)])
+        assert both["stats"]["batches"] == 1
+        assert both["stats"]["max_rows"] == 2
+        for i, seed in enumerate((7, 21)):
+            row = both["results"][i]
+            assert row["counts"]["simulations"] == row["counts"]["mate_probe_calls"] == 0
+            assert row["counts"]["model_positions"] == row["counts"]["greedy_decisions"] == 1
+            single = play([(i + 2, seed)])
+            assert row["moves"] == single["results"][0]["moves"]
+    finally:
+        bridge.close()
+
+
+def test_boshen_real_800_no_mate_and_pending_is_greedy():
+    settings = _settings("bga1000-v5", mode="turn_search", tuning={})
+    bridge = KiramekiEngineBridge(settings)
+    try:
+        # A proven mate, an ordinary opening, and the pending token return
+        # immediately after the blind reservation in the recorded game.
+        moves = MATE_CASE["moves"]
+        n = moves.index("return:R")
+        bridge.call({"cmd": "batchStep", "items": [
+            {"slot": 0, "seed": 1, "seat": 0, "moves": moves},
+            {"slot": 1, "seed": 7, "seat": 1},
+            {"slot": 2, "seed": 1, "seat": 0, "moves": moves[:n]},
+        ]})
+        response = bridge.call({"cmd": "batchStep", "items": [{"slot": i} for i in range(3)]})
+        mate, opening, pending = response["results"]
+        for row in (mate, opening):
+            assert row["counts"]["simulations"] == 800
+            assert row["counts"]["search_decisions"] == 1
+            assert row["counts"]["mate_probe_calls"] == 0
+        assert pending["counts"]["simulations"] == 0
+        assert pending["counts"]["greedy_decisions"] == 1
+        assert pending["moves"][0]["usi"].startswith("return:")
+        assert 8 < response["stats"]["max_rows"] <= 17
+    finally:
+        bridge.close()

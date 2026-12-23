@@ -1,0 +1,38 @@
+{
+  "policy_a": {
+    "name": "r36_final_greedy",
+    "kind": "greedy_checkpoint",
+    "checkpoint": "runtime/kirameki_256x4_r36_s1024n4_fpu_20261208/checkpoints/final.pt"
+  },
+  "policy_b": {
+    "name": "宝神_greedy",
+    "kind": "kirameki",
+    "kirameki": {
+      "engine_dir": "runtime/kirameki_engine_20261208",
+      "level_id": "bga1000-v5",
+      "backend": "webgpu",
+      "ponder_mode": "disabled",
+      "webgpu_adapter": "NVIDIA",
+      "mode": "greedy",
+      "active_games": 128,
+      "inference_batch_size": 128,
+      "tuning": {
+        "bga1000-v5": {
+          "mateProbeMs": 0
+        }
+      }
+    }
+  },
+  "pairs": 2000,
+  "seed_start": 2026122100,
+  "workers": 1,
+  "device": "cuda",
+  "max_completed_turns": 400,
+  "progress_every": 10,
+  "summary_every": 50,
+  "bootstrap_resamples": 2000,
+  "bootstrap_seed": 20261221,
+  "metadata": {
+    "purpose": "matched main-turn budget, greedy follow-ups, no mate probe or ponder"
+  }
+}

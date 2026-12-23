@@ -131,6 +131,17 @@ class EntityAttentionV2Config(EntityAttentionConfig):
             raise ValueError("color_v2 and structured_policy require color_tokens")
 
 
+@dataclass(frozen=True, slots=True)
+class ColorV3Config(EntityAttentionV2Config):
+    """Separate config keeps serialized V2 checkpoints unchanged."""
+    color_v3: bool = True
+
+    def __post_init__(self):
+        EntityAttentionV2Config.__post_init__(self)
+        if self.color_v3 is not True or not self.color_v2 or self.structured_policy:
+            raise ValueError("Color V3 requires color_v3=true, color_v2=true and no structured policy")
+
+
 class EntityAttentionLayer(nn.Module):
     def __init__(self, hidden: int, heads: int) -> None:
         super().__init__()
@@ -341,10 +352,20 @@ class EntityAttention(ActorCritic):
             tuple(ACTION_FEATURE_NAMES.index(name.format(color)) for color in gem_names)
             for name in ("take_{}_scaled", "payment_{}_scaled", "return_{}_scaled")
         ), dtype=torch.long), persistent=False)
-        self.context_encoder = nn.Linear(self.context_indices.numel(), hidden)
-        self.player_encoder = nn.Linear(14, hidden)
-        self.card_encoder = nn.Linear(FEATURE_SCHEMA.card_dim, hidden)
-        self.noble_encoder = nn.Linear(FEATURE_SCHEMA.noble_dim, hidden)
+        self.color_v3 = isinstance(self.config, ColorV3Config)
+        if self.color_v3:
+            from .color_features import ActionColorEncoder, LocalColorEncoder
+            context_names = tuple(n for i, n in enumerate(GLOBAL_FEATURE_NAMES) if i not in own + other)
+            self.context_groups = LocalColorEncoder(context_names)
+            self.player_groups = LocalColorEncoder(tuple(GLOBAL_FEATURE_NAMES[i] for i in own))
+            resources = len(global_color_names)
+            self.card_groups = LocalColorEncoder(CARD_FEATURE_NAMES, resources + int(self.config.market_relations))
+            self.noble_groups = LocalColorEncoder(NOBLE_FEATURE_NAMES, resources)
+        self.context_encoder = nn.Linear(
+            self.context_groups.output_dim if self.color_v3 else self.context_indices.numel(), hidden)
+        self.player_encoder = nn.Linear(self.player_groups.output_dim if self.color_v3 else 14, hidden)
+        self.card_encoder = nn.Linear(self.card_groups.output_dim if self.color_v3 else FEATURE_SCHEMA.card_dim, hidden)
+        self.noble_encoder = nn.Linear(self.noble_groups.output_dim if self.color_v3 else FEATURE_SCHEMA.noble_dim, hidden)
         self.type_embedding = nn.Embedding(6, hidden)  # global/player/market/reserve/noble/pending
         self.owner_embedding = nn.Embedding(3, hidden)  # none/self/opponent
         self.tier_embedding = nn.Embedding(4, hidden)  # none/market T1/T2/T3
@@ -354,7 +375,11 @@ class EntityAttention(ActorCritic):
         self.has_actor = branch != "value"
         self.has_critic = branch != "policy"
         if self.has_actor:
-            self.action_encoder = nn.Sequential(nn.Linear(FEATURE_SCHEMA.action_dim, hidden), nn.GELU())
+            action_dim = FEATURE_SCHEMA.action_dim
+            if self.color_v3:
+                self.action_groups = ActionColorEncoder(ACTION_FEATURE_NAMES, hidden)
+                action_dim = self.action_groups.output_dim
+            self.action_encoder = nn.Sequential(nn.Linear(action_dim, hidden), nn.GELU())
             self.query_norm = nn.LayerNorm(hidden)
             self.memory_norm = nn.LayerNorm(hidden)
             self.cross_attention = EntityAttentionLayer(hidden, self.config.heads)
@@ -362,7 +387,11 @@ class EntityAttention(ActorCritic):
         if self.has_critic:
             self.critic = _value_head(hidden, self.config.value_readout)
         if self.config.market_relations:
-            self.market_relation_encoder = nn.Linear(len(MARKET_RELATION_FEATURE_NAMES), hidden, bias=False)
+            relation_dim = len(MARKET_RELATION_FEATURE_NAMES)
+            if self.color_v3:
+                # Per-color opponent deficits enter the local card encoder.
+                relation_dim -= len(GEM_COLORS)
+            self.market_relation_encoder = nn.Linear(relation_dim, hidden, bias=False)
         v2 = isinstance(self.config, EntityAttentionV2Config)
         self.color_features_v2 = None
         if v2 and self.config.color_v2:
@@ -376,7 +405,9 @@ class EntityAttention(ActorCritic):
             self.card_cost_color_proj = nn.Linear(hidden, hidden, bias=False)
             self.card_bonus_color_proj = nn.Linear(hidden, hidden, bias=False)
             self.noble_req_color_proj = nn.Linear(hidden, hidden, bias=False)
-            if self.has_actor:
+            if self.color_v3:
+                nn.init.normal_(self.color_id_embedding.weight, std=0.02)
+            elif self.has_actor:
                 self.action_take_color_proj = nn.Linear(hidden, hidden, bias=False)
                 self.action_payment_color_proj = nn.Linear(hidden, hidden, bias=False)
                 self.action_return_color_proj = nn.Linear(hidden, hidden, bias=False)
@@ -461,6 +492,8 @@ class EntityAttention(ActorCritic):
             modules += (self.color_encoder, self.color_input_norm, self.color_id_embedding,
                         self.card_cost_color_proj, self.card_bonus_color_proj,
                         self.noble_req_color_proj)
+        if self.color_v3:
+            modules += (self.context_groups, self.player_groups, self.card_groups, self.noble_groups)
         tokens = () if self.value_token is None else (self.value_token,)
         return tokens + tuple(parameter for module in modules for parameter in module.parameters())
 
@@ -471,14 +504,7 @@ class EntityAttention(ActorCritic):
                           else global_features.to(compute_dtype))
         batch_size = global_features.shape[0]
         opponent_features = global_features[:, self.opponent_indices]
-        players = self.player_encoder(torch.cat((
-            compute_global[:, self.self_indices],
-            compute_global[:, self.opponent_indices]), dim=0)).split(batch_size)
         roles = self._role_weights()
-        base = torch.cat((
-            self.context_encoder(compute_global[:, self.context_indices]).unsqueeze(1),
-            players[0].unsqueeze(1), players[1].unsqueeze(1)), dim=1) + roles[:3].unsqueeze(0)
-
         card_sets = (
             (batch.market_t1, batch.market_t1_mask),
             (batch.market_t2, batch.market_t2_mask),
@@ -499,8 +525,6 @@ class EntityAttention(ActorCritic):
             card_known = card_mask & (card_input[..., _CARD_KNOWN] > 0.5)
             card_encoder_input = torch.where(
                 card_known.unsqueeze(-1) | self._card_public_mask, card_encoder_input, 0)
-        encoded_cards = self.card_encoder(card_encoder_input) + roles[self._card_roles]
-        if self.config.color_tokens:
             market_slots = 3 * FEATURE_SCHEMA.market_capacity
             self_start = market_slots
             opponent_start = self_start + FEATURE_SCHEMA.reserved_capacity
@@ -516,8 +540,9 @@ class EntityAttention(ActorCritic):
             noble_values = torch.where(
                 noble_valid[:, :, None, None],
                 noble_input[..., self._noble_color_indices], 0).sum(1)
+            resources = compute_global[:, self._color_global_indices].transpose(1, 2)
             color_features = torch.cat((
-                compute_global[:, self._color_global_indices].transpose(1, 2),
+                resources,
                 market_values.transpose(1, 2) / 12.0,
                 self_values.transpose(1, 2) / 3.0,
                 opponent_values.transpose(1, 2) / 3.0,
@@ -529,14 +554,10 @@ class EntityAttention(ActorCritic):
             color_init = self.color_encoder(color_features)
             color_init = color_init + self.color_id_embedding.weight.unsqueeze(0)
             color_init = _layer_norm_inference(self.color_input_norm, color_init)
-            card_costs_5 = torch.where(
-                card_known.unsqueeze(-1), card_input[..., self._card_cost_color_indices], 0)
-            card_bonus_5 = torch.where(
-                card_known.unsqueeze(-1), card_input[..., self._card_bonus_color_indices], 0)
-            encoded_cards = (
-                encoded_cards
-                + torch.einsum("bnc,bch->bnh", card_costs_5, self.card_cost_color_proj(color_init))
-                + torch.einsum("bnc,bch->bnh", card_bonus_5, self.card_bonus_color_proj(color_init)))
+        context = compute_global[:, self.context_indices].unsqueeze(1)
+        player_inputs = torch.stack((compute_global[:, self.self_indices],
+                                     compute_global[:, self.opponent_indices]), dim=1)
+        noble_inputs = torch.where(noble_valid.unsqueeze(-1), noble_input, 0)
         if self.config.market_relations:
             # Public market reservations use the same relation projection.
             # Self-known deck reservations retain their original private
@@ -547,13 +568,35 @@ class EntityAttention(ActorCritic):
                 self.market_token_scales, self.market_gold_scale)
             if relations.dtype != compute_dtype:
                 relations = relations.to(compute_dtype)
+        if self.color_v3:
+            opponent_deficit = None
+            if self.config.market_relations:
+                # The pending card is outside the public-market relation rows.
+                opponent_deficit = F.pad(relations[..., :len(GEM_COLORS)], (0, 0, 0, 1))
+                relations = relations[..., len(GEM_COLORS):]
+            context = self.context_groups(context)
+            player_inputs = self.player_groups(player_inputs)
+            card_encoder_input = self.card_groups(card_encoder_input, resources, opponent_deficit)
+            noble_inputs = self.noble_groups(noble_inputs, resources)
+        base = torch.cat((self.context_encoder(context), self.player_encoder(player_inputs)), dim=1)
+        base = base + roles[:3].unsqueeze(0)
+        encoded_cards = self.card_encoder(card_encoder_input) + roles[self._card_roles]
+        if self.config.color_tokens:
+            card_costs_5 = torch.where(
+                card_known.unsqueeze(-1), card_input[..., self._card_cost_color_indices], 0)
+            card_bonus_5 = torch.where(
+                card_known.unsqueeze(-1), card_input[..., self._card_bonus_color_indices], 0)
+            encoded_cards = (
+                encoded_cards
+                + torch.einsum("bnc,bch->bnh", card_costs_5, self.card_cost_color_proj(color_init))
+                + torch.einsum("bnc,bch->bnh", card_bonus_5, self.card_bonus_color_proj(color_init)))
+        if self.config.market_relations:
             encoded_cards = torch.cat((
                 encoded_cards[:, :-1] + self.market_relation_encoder(relations),
                 encoded_cards[:, -1:]), dim=1)
         encoded_cards = torch.where(card_mask.unsqueeze(-1), encoded_cards, 0)
 
-        encoded_nobles = (self.noble_encoder(torch.where(noble_valid.unsqueeze(-1), noble_input, 0))
-                          + roles[8])
+        encoded_nobles = self.noble_encoder(noble_inputs) + roles[8]
         if self.config.color_tokens:
             noble_req_5 = torch.where(
                 noble_valid.unsqueeze(-1), noble_input[..., self._noble_color_indices[0]], 0)
@@ -577,9 +620,13 @@ class EntityAttention(ActorCritic):
     def _actor_logits(self, prepared: TorchDecisionBatch, state: tuple[Tensor, Tensor]) -> Tensor:
         masked = torch.where(prepared.candidate_mask.unsqueeze(-1), prepared.candidate_features, 0)
         raw = masked.to(self._inference_dtype)
-        query = self.action_encoder(raw)
         memory, valid = state
-        if self.config.color_tokens:
+        normalized_memory = _layer_norm_inference(self.memory_norm, memory)
+        action_inputs = raw
+        if self.color_v3:
+            action_inputs = self.action_groups(raw, normalized_memory[:, -len(GEM_COLORS):])
+        query = self.action_encoder(action_inputs)
+        if self.config.color_tokens and not self.color_v3:
             color_out = memory[:, -len(GEM_COLORS):]
             take_5 = raw[..., self._action_color_indices[0]]
             pay_5 = raw[..., self._action_color_indices[1]]
@@ -592,7 +639,7 @@ class EntityAttention(ActorCritic):
                 + torch.einsum("bkc,bch->bkh", ret_5, self.action_return_color_proj(color_out)))
         query = query + self.cross_attention(
             _layer_norm_inference(self.query_norm, query),
-            _layer_norm_inference(self.memory_norm, memory), valid)
+            normalized_memory, valid)
         logits = self.actor(query.float()).squeeze(-1).float()
         if self.structured_policy is not None:
             if self.config.structured_policy == "contextual":

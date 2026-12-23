@@ -1,5 +1,11 @@
 # 当前项目状态
 
+2026-12-21，[宝系列统一单 GPU Owner 多 Worker 池](guides/kirameki_engine_evaluation_zh-CN.md)上线（`backend=torch_cuda`/`torch_cpu`）：保留网站原版 `csplendor.wasm` 与 `worker.mjs` 搜索/规则逻辑不变，通过零依赖 PyTorch ONNX 执行器（`inductor-cudagraph` + GPU 侧 `legalIds` softmax）与轻量 Node 二进制 IPC 异步步进，同时支持宝神（`leafBatch=8`）与宝凰（`leafBatch=64`）。云端 4090 D 实测 32 局 800 模拟宝神走法与原 `ort_cpu` 32/32 一致，宝神 FP32 纯推理达 20.3–25.9 万 rows/s（提速 46×–48×），320 局完整 R36 S800N1 vs 宝神端到端净运行 316.4 秒（1.01 局/秒，相对原 WebGPU 提速约 10×）。
+
+2026-12-21，[宝系列跨局批处理](guides/kirameki_engine_evaluation_zh-CN.md)支持双方零搜索对宝神、宝凰，以及本方 FPU S800N1（总 800）对宝神 800 次、单树 batch 8。新模板每组 2,000 pair，关闭斩杀和 ponder，额外决策使用 greedy。
+
+2026-12-21，[Color V3 离线对照](guides/attention_variants_zh-CN.md#color-v3)沿用 256×4 主干，普通颜色字段共享编码。实验入口为 `--arm color_v3`，主线不变，棋力待测。
+
 2026-12-17，[R41 实验启动器](guides/r41_iteration_zh-CN.md)支持 P0 采集对照、P1 双塔标定及 P3 固定局面诊断与同权重搜索对战。P0 六轮 C 对 A 得分 50.60%，配对区间跨 50%。P3.2 两组对战区间均跨 50%，P3.3 可用 `scripts/r41_tmux.sh p33` 运行固定轨迹单轮 BCD 标签实验。
 
 2026-12-15，[256×4 模型变体](guides/attention_variants_zh-CN.md)新增上下文结构化 Policy。市场买牌、买保留牌和留牌独立打分，显式计入留牌获得黄金。共享主干实验入口为 `structured` 和 `structured_color_v2`，新版棋力尚未评测。

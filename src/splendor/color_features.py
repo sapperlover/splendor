@@ -158,3 +158,60 @@ class ColorFeaturesV2(nn.Module):
         # [B, tier, color, metric] -> [B, color, tier * metric].
         result = torch.stack(metrics, dim=-1).permute(0, 2, 1, 3)
         return result.reshape(batch, colors, self.extra_dim).to(dtype=cards.dtype)
+
+
+class ColorGroups(nn.Module):
+    """Split ordinary color columns from scalars, including gold."""
+
+    width = 32
+
+    def __init__(self, names: tuple[str, ...]):
+        super().__init__()
+        colors = tuple(c.value for c in GEM_COLORS)
+        groups = [[names.index(name.replace(colors[0], c)) for c in colors]
+                  for name in names if colors[0] in name.split("_")]
+        used = {i for group in groups for i in group}
+        scalars = [i for i in range(len(names)) if i not in used]
+        self.register_buffer("scalars", torch.tensor(scalars), persistent=False)
+        self.register_buffer("groups", torch.tensor(groups), persistent=False)
+
+
+class LocalColorEncoder(ColorGroups):
+    """Share one MLP across five colors within each entity type, without color IDs."""
+
+    def __init__(self, names: tuple[str, ...], extra_features: int = 0):
+        super().__init__(names)
+        self.local = nn.Sequential(
+            nn.Linear(len(self.groups) + extra_features, self.width),
+            nn.GELU(),
+            nn.Linear(self.width, self.width),
+        )
+        self.output_dim = len(self.scalars) + self.width
+
+    def forward(self, inputs: Tensor, resources: Tensor | None = None,
+                opponent_deficit: Tensor | None = None) -> Tensor:
+        # [batch, entity, color, feature]. Join related quantities before pooling.
+        features = inputs[..., self.groups].transpose(-1, -2)
+        if resources is not None:
+            features = torch.cat((features, resources[:, None].expand(-1, inputs.size(1), -1, -1)), -1)
+        if opponent_deficit is not None:
+            features = torch.cat((features, opponent_deficit.unsqueeze(-1)), -1)
+        pooled = self.local(features).sum(dim=2)
+        return torch.cat((inputs[..., self.scalars], pooled), -1)
+
+
+class ActionColorEncoder(ColorGroups):
+    """Pool normalized contextual tokens separately for every action resource group."""
+
+    def __init__(self, names: tuple[str, ...], hidden: int):
+        super().__init__(names)
+        self.projection = nn.Linear(hidden, self.width - 1, bias=False)
+        self.output_dim = len(self.scalars) + self.width * len(self.groups)
+
+    def forward(self, inputs: Tensor, colors: Tensor) -> Tensor:
+        features = self.projection(colors)
+        # Keep the amount even when all contextual features are zero.
+        basis = torch.cat((torch.ones_like(features[..., :1]), features), -1)
+        weights = inputs[..., self.groups]
+        pooled = torch.bmm(weights.flatten(1, 2), basis)
+        return torch.cat((inputs[..., self.scalars], pooled.reshape(*inputs.shape[:2], -1)), -1)

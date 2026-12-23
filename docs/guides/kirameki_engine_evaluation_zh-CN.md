@@ -1,5 +1,109 @@
 # Kirameki 宝神／宝凰离线固定配对评测
 
+## 2026-12-21 统一单 GPU Owner 多 Worker 池（`backend=torch_cuda`）
+
+为解决原跨局 WebGPU 路径（单进程 Dawn/Vulkan + 单核 WASM + 串行交替波次）在大规模搜索对局中吞吐过低的问题，新增 `torch_cuda`／`torch_cpu` 统一加速池（[kirameki_onnx_torch.py](../../src/splendor/kirameki_onnx_torch.py)、[kirameki_pool.py](../../src/splendor/kirameki_pool.py)）。**该架构完整保留网站原版 `csplendor.wasm` 与 `worker.mjs` 的规则、编码器、确定化、对手重确定化、动态 `c_puct`、FPU、RNG 和动作映射，仅将 ONNX 前向推理与多局调度重构为原生 CUDA 多进程池**：
+
+- **零依赖原生 PyTorch ONNX 执行器**：直接解析经 SHA-256 校验的网站 `.onnx` 文件，启动时一次性折叠常量图与 weight-only INT8 反量化权重，按静态 batch 桶特化为无图断裂的 `torch.compile(fullgraph=True)` + CUDA Graph，并在 GPU 侧直接完成 `legalIds` 索引与分段 softmax，仅通过单次合并 D2H 回传合法动作先验与 value（传输量较完整 `[B, 3049]` logits 缩小约 80×–100×）。
+- **轻量 Node + 二进制 UNIX socketpair + 异步单局步进**：启用 `torch_cuda`／`torch_cpu` 后，Node Worker 跳过加载 Dawn、Vulkan 与 14 MB `ort-wasm`，只实例化 `csplendor.wasm`，并通过二进制 socketpair 与异步 `submitSlots`／`slotDone` 逐局回传，消除 `Promise.all` 尾延迟与本方／对手串行互等。
+- **单 GPU Owner + 多 CPU Worker 架构**：主进程独占 CUDA 上下文同时持有本方模型（`FrozenSearchInference`，`native-cudagraph`）与宝神／宝凰模型（`KiramekiTorchEvaluator`，`inductor-cudagraph`），通过 POSIX `/dev/shm` 与 `pool_workers` 个无 CUDA 上下文的 Worker 进程通信，支持同时驱动数百局并跨 Worker 合批到 B500／B1024。同时放开 `turn_search` 对宝凰（`phoenix-v1`，`leafBatch=64`，关闭斩杀与 ponder）的支持。
+
+| 配置（`configs/kirameki/`） | 本方 | 网站对手 | 池参数（Worker / 活跃局 / 网站最大批） |
+| --- | --- | --- | --- |
+| [pool_boshen_s800n1_2000pairs.json](../../configs/kirameki/pool_boshen_s800n1_2000pairs.json) | Native FPU S800N1（总 800） | 宝神 800 次，`leafBatch=8`，关斩杀／ponder | `W=12` / `A=640` / `B1024`（FP32） |
+| [pool_boshen_greedy_2000pairs.json](../../configs/kirameki/pool_boshen_greedy_2000pairs.json) | greedy | 宝神 greedy | `W=10` / `A=320` / `B512`（FP32） |
+| [pool_phoenix_greedy_2000pairs.json](../../configs/kirameki/pool_phoenix_greedy_2000pairs.json) | greedy | 宝凰 greedy | `W=10` / `A=320` / `B512`（FP32） |
+| [pool_phoenix_s20000_500pairs.json](../../configs/kirameki/pool_phoenix_s20000_500pairs.json) | Native FPU S800N1（可按需调预算） | 宝凰 20,000 次，`leafBatch=64`，关斩杀／ponder | `W=10` / `A=160` / `B512`（FP32；可按需选 `tf32`/`bfloat16`） |
+
+云端 RTX 4090 D（`~/splendor-kirameki-pool-20261221`）无需 `node-webgpu` 或 Vulkan ICD 包装器，直接将 Node 加入 `PATH` 即可运行并支持原 `--resume`：
+
+```bash
+ssh -p 21556 u2023212739@10.160.17.102
+cd ~/splendor-kirameki-pool-20261221
+export PATH="$HOME/.nvm/versions/node/v24.21.0/bin:$PATH"
+PYTHONPATH=src OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  TORCHINDUCTOR_COMPILE_THREADS=4 TORCHINDUCTOR_CACHE_DIR="$PWD/runtime/torchinductor_cache" \
+  "$HOME/miniforge3/envs/splendor/bin/python" -m splendor.evaluation \
+  --config configs/kirameki/pool_boshen_s800n1_2000pairs.json \
+  --output runtime/formal/pool_boshen_s800n1_2000pairs/summary.json --resume
+```
+
+### R36 对宝神 C、F、G 搜索对照
+
+在上述云端目录执行 `tmux new-session -d -s boshen_cfg 'bash scripts/run_r36_boshen_cfg_2000.sh'`。[脚本](../../scripts/run_r36_boshen_cfg_2000.sh) 按 C、F、G 顺序运行，中断后用同一命令续跑。仅生成配置并检查模型和资产时执行 `bash scripts/run_r36_boshen_cfg_2000.sh --prepare-only`。日志在 `runtime/formal/r36_boshen_cfg_fp16_2000pairs/run.log`，各组子目录保存配置、汇总和原始对局。
+
+三组均采用已完成的 FP16 S800N1 面板的前 2,000 个种子（2026122100–2026124099），每组 4,000 局，双方每个可搜索主行动各 800 次。固定宝神 leaf batch 8，关闭斩杀和 ponder。C 为 native S200N4（200 × 4），F 为 native_chance S800N1（我方单树 leaf batch 1），两组 FPU 0.3、c_puct 1.0。G 为 native S800N1，FPU 0.2、固定 c_puct 1.5。比较基线时取相同种子子集。
+
+### 统一 CUDA 池实测与等价性验证（2026-12-21）
+
+- **数值与走法等价性**：在真实开局与中局盘面上，PyTorch ONNX 执行器相对原版 `ort.wasm` 的 FP32 最大误差为宝神 `logits <= 1.91e-5` / `value <= 3.58e-7`、宝凰 `logits <= 3.43e-5` / `value <= 4.17e-7`，16/16 argmax 完全一致；本地 4 局完整 greedy 对局与原 `wasm_cpu` 逐手棋谱 100% 相同；云端 32 个宝神开局 800 模拟落子与原 `ort_cpu` **32/32 完全一致**。
+- **单模型纯推理吞吐（RTX 4090 D，`inductor-cudagraph`）**：
+  - 宝神（`h128l3_long100k`，FP32）：B256 **1.263 ms（202,646 rows/s）**，B512 **2.067 ms（247,720 rows/s）**，B1024 **3.954 ms（259,010 rows/s）**（原 WebGPU B256 为 44.6 ms / 5,365 rows/s，提速 **46×–48×**）。
+  - 宝凰（`h384l8_v4v5`）：FP32 B256 **8.737 ms（29,302 rows/s）**；TF32 B512 **12.157 ms（42,117 rows/s）**；BF16 B256 **3.157 ms（81,082 rows/s）**。
+- **32 局宝神单手 800 模拟（单 Node 对比）**：原单 WebGPU 为 5.508 秒（5.81 手/s，推理 4,772 ms），4 WebGPU 进程为 7.741 秒（16.53 手/s）；新架构单 Node + `torch_cuda` 仅 **1.134 秒（28.23 手/s，推理 267 ms）**。
+- **端到端完整对局（RTX 4090 D，R36 FPU S800N1 vs 宝神 800 次，精确 FP32）**：
+  - `W=10, A=128`（64 pair / 128 局，无补位）：净运行 **182.33 秒（0.70 局/秒）**。
+  - `W=12, A=320`（160 pair / 320 局，无补位）：热缓存预热 36.9 秒，净运行 **316.38 秒（1.01 局/秒，0.99 秒/局）**，其中宝神 681 万次推理仅耗时 53.34 秒；相对原 WebGPU 批处理（64 局约 638 秒，约 0.10 局/秒）实测端到端提速 **~10×**。2,000 pair 正式面板在 `A=640` 持续补位满批下预计进一步缩短。
+- **回归测试**：`tests/test_kirameki_pool.py`、`tests/test_kirameki_local_batch.py`、`tests/test_kirameki_engine.py` 全部通过（覆盖两档模型数值与 `legalIds` softmax 校验、greedy 与 `wasm_cpu` 逐手一致、`--resume` 日志哈希不变，以及宝神 `leafBatch=8` 与宝凰 `leafBatch=64` 的 `turn_search` 完整局）。
+
+## 2026-12-21 跨局批处理与等预算对战（原 WebGPU 路径）
+
+以下三组均以本方 256×4 R36 为 A，网站对手为 B。每组 2,000 pair（4,000 局），同一组种子从 2026122100 开始，每个种子交换先后手。胜率区间以 pair 为单位重采样。改用其他模型时同步修改 `policy_a.checkpoint`、`policy_a.name` 及输出目录。
+
+| 配置（`configs/kirameki/`） | 本方 | 网站对手 | 活跃局上限 / 网站推理行数上限 |
+| --- | --- | --- | --- |
+| [batch_boshen_greedy_2000pairs.json](../../configs/kirameki/batch_boshen_greedy_2000pairs.json) | greedy | 宝神 greedy | 128 / 128 |
+| [batch_phoenix_greedy_2000pairs.json](../../configs/kirameki/batch_phoenix_greedy_2000pairs.json) | greedy | 宝凰 greedy | 128 / 128 |
+| [batch_boshen_s800n1_2000pairs.json](../../configs/kirameki/batch_boshen_s800n1_2000pairs.json) | Native FPU S800N1，总 800 | 宝神每主回合 800 次，单树 leaf batch 8 | 64 / 256 |
+
+- `policy_b.kirameki.mode=greedy` 只借助网站 WASM 根编码器提取当前玩家特征与合法动作 ID。取首次 `collect` 的唯一根行，此时已完成模拟数必须为零。直接对原始 ONNX 的合法 logits 取最大值，不回传 value、不读访问次数、不调用网站选点。两方都为零模拟。
+- `mode=turn_search` 仅支持宝神。本方单世界、`fpu_reduction=0.3`、`c_puct=1.0`，根噪声为零。宝神保留原生 Worker 的 `aiAction`、动态探索系数、FPU、确定化和对手重确定化。双方仅在有选择的主行动搜索。支付、归还、贵族等额外决策用同一模型 greedy，唯一候选可直接提交。每方每主回合最多 800 次，按各自引擎的模拟计数衡量。双方动作编码、根评估和提前终局处理不同，网络前向行数、耗时可能不同。
+- 两种模式强制关闭斩杀及 ponder。配置要求 `ponder_mode=disabled` 且无额外模拟，生效参数固定为 `mateProbeMs=0`、`ponder=false`。批处理宿主若收到斩杀调用会直接报错。禁止混用 greedy 与有搜索模式、不同模拟预算或宝凰批处理搜索。
+- 调度使用单个 Python 进程与常驻 Node，`workers=1`，不填顶层 `execution`。本方用共享模型与 NativeBatchRunner，搜索模板为 FP32/native-cudagraph。站点用下载的 INT8 ONNX 和 WebGPU，通过 Worker 自带的合批器跨局合并网络请求，每局独立管理裁判与树。桥接仅回传增量棋谱，在本方回合和终局传回盘面。WebGPU 仍采用固定行数填充，尾批及少量活跃局时效率偏低。可用 `active_games`、`inference_batch_size` 分别控制活跃局数与网站合批上限。搜索时调整本方活跃局上限还需覆盖 `policy_a.inference.batch_buckets` 的容量。
+- 本方与网站的真实模拟数见 pair JSONL 的 `policy_a_stats.simulations` 和 `policy_b_stats.simulations`。网站另记 `search_decisions`、`greedy_decisions`、`model_positions`、`reused_visits`。汇总的 `execution_stats.site_inference` 记录跨局推理批数、有效行数、最大有效行数和推理耗时，`local_inference` 为本方实际批数与行数。同一波游戏时间有重叠，计算吞吐应取完整运行的墙钟耗时。恢复前保留首次测速结果，空恢复的耗时只代表这次检查。
+- CPU 短测可改为 `device=cpu` 和 `backend=wasm_cpu`，搜索时移除仅限 CUDA 的 `policy_a.inference`。若降低模拟预算，两边必须同步修改。批处理模式与旧模式的配置、源码身份不同，使用新目录。
+
+本地具备 CUDA、Dawn 和 Vulkan 时，按下文 GPU 依赖说明准备后，从仓库根目录执行。可替换 `panel` 为 `phoenix_greedy` 或 `boshen_s800n1`。
+
+```bash
+panel=boshen_greedy
+conda run --no-capture-output -n splendor env PYTHONPATH=src \
+  python scripts/run_recorded_evaluation.py \
+  --config "configs/kirameki/batch_${panel}_2000pairs.json" \
+  --output "runtime/kirameki_batch/${panel}/summary.json" --resume
+```
+
+云机已准备独立目录，复用原始模型和网站资源。云端配置加入了该机的 Node/glibc/Vulkan 启动器。此目录没有 Git 元数据，直接使用固定配对入口。下列命令会启动正式面板。
+
+```bash
+ssh -p 21556 u2023212739@10.160.17.102
+cd ~/splendor-kirameki-batch-20261221.Peqbdo
+panel=boshen_greedy
+PYTHONPATH=src OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  TORCHINDUCTOR_COMPILE_THREADS=4 TORCHINDUCTOR_CACHE_DIR="$PWD/runtime/torchinductor_cache" \
+  "$HOME/miniforge3/envs/splendor/bin/python" -m splendor.evaluation \
+  --config "runtime/panels/batch_${panel}_2000pairs.json" \
+  --output "runtime/formal/${panel}/summary.json" --resume
+```
+
+### 批处理验证范围
+
+本地真实 Worker 用例覆盖两档零搜索跨局与单局选点一致、已知斩杀局面关闭探测、宝神 800 次和等待归还时零模拟、补位与恢复。云机 RTX 4090 D 的 `runtime/smoke/` 保留初版调度下的宝神 greedy、宝凰 greedy 和双方低预算 S8N1（各总 8）三组各 4 pair，24 局均自然终局，空恢复后 12 份 pair 日志哈希不变。32 个宝神开局的单手测试合计完成 25,600 次模拟，最大合批 256 行，用时约 5.41 秒。这些短测只验证工程行为。
+
+定稿后在同一云机执行以下验证。原件位于云机 `runtime/final/`，配置位于 `runtime/panels/`，本地副本位于 `runtime/kirameki_batch_acceptance_20261221/`。远端 `runtime/acceptance.sha256` 记录实际运行源码、扩展和证据的哈希。复现时使用以上云机命令，将配置和输出替换为下表验证配置和新输出路径，去掉 `--resume`。
+
+| 验证配置 | 完整 pair | 含初始化耗时 | 实际最大网站批次 |
+| --- | ---: | ---: | ---: |
+| `batch_boshen_greedy_64pairs.json` | 64 | 23.24 秒 | 128 |
+| `batch_phoenix_greedy_64pairs.json` | 64 | 26.43 秒 | 128 |
+| `boshen_s800n1_one.json` | 1 | 134.95 秒 | 16 |
+
+258 局全部规则终局。两组 greedy 的双方模拟数均为 0。S800N1 换座两局双方分别各 25、28 个主回合，每方实际模拟数为 20,000、22,400。两局并行下网站推理耗时 105.86 秒，推理上限 256 行，实际最多 16 行。此样本无法估计正式搜索的满批耗时。按 64 pair 含初始化与尾批的平均速度线性折算，2,000 pair 的两组 greedy 约为 12.1 和 13.8 分钟，尚未跑正式面板。
+
+## 原有逐局模式
+
+以下为默认 `mode=website` 的历史模板和协议，沿用各档斩杀与原有预算。要做关闭斩杀的等预算评测，请选择上面的批处理配置。
+
 在现有固定配对评测中，将对手设为 `kind=kirameki`，并选择宝神 `bga1000-v5` 或宝凰 `phoenix-v1`。CPU 和 GPU 各有两份 2,000 pair 配置，使用 256×4 R36 的 FPU S1024N4（每世界 1,024 次，4 世界，总 4,096 次）。更换本方 `policy_a` 即可使用其他已有策略或 checkpoint。
 
 ## 架构
@@ -83,7 +187,7 @@ GPU 模板的本方使用 `device=cuda`、`workers=1`，对手使用 WebGPU。�
 本次 RTX 4090 D 云机的独立工作目录是 `~/splendor-kirameki-gpu-20261208.gAC3C7`。云机系统 glibc 为 2.31，使用配置中指定的 Node 启动器加载工作目录内的 glibc 2.35 和 NVIDIA EGL Vulkan ICD。评测环境和系统库沿用原来的安装。云机暂存目录可直接运行固定配对入口。
 
 ```bash
-ssh -p 20414 u2023212739@10.160.17.102
+ssh -p 21556 u2023212739@10.160.17.102
 cd ~/splendor-kirameki-gpu-20261208.gAC3C7
 opponent=boshen
 conda run --no-capture-output -n splendor env PYTHONPATH=src OMP_NUM_THREADS=1 \
@@ -140,7 +244,7 @@ conda run --no-capture-output -n splendor env PYTHONPATH=src \
 
 ## 限制
 
-- Kirameki 固定配对使用逐局调度，CUDA pool 尚未接入。WASM CPU 与 WebGPU 的 ONNX 数值和搜索轨迹允许出现差异，正式结果应记录后端和设备。
+- 历史 website 模式使用逐局调度。新模式走独立跨局调度，未接入 native_cuda_pool。WASM CPU 与 WebGPU 的 ONNX 数值和搜索轨迹允许出现差异，正式结果应记录后端和设备。
 - 没有实现网站墙钟 ponder 的逐位等价；`fixed_simulations` 只是可复现的额外预算，必须在报告里保留该口径。
 - 网站 `max-turns`、`timeout`、`resign` 不当作正常规则终局；出现时会以工程截断记录并需要人工检查。
 - 多 worker 的 Node 进程常驻和 pair 级别恢复沿用现有进程池；未做 2000 pair 级本机吞吐验收。

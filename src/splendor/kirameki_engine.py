@@ -70,10 +70,12 @@ LEVEL_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 SUPPORTED_LEVELS = tuple(LEVEL_PRESETS)
-SUPPORTED_BACKENDS = ("wasm_cpu", "webgpu")
+TORCH_POOL_BACKENDS = ("torch_cuda", "torch_cpu")
+SUPPORTED_BACKENDS = ("wasm_cpu", "webgpu", "ort_cpu", *TORCH_POOL_BACKENDS)
+ORT_PACKAGE_DIR = Path("runtime/kirameki_ort")
 DEFAULT_WEBGPU_PACKAGE_DIR = Path("runtime/kirameki_webgpu")
 KIRAMEKI_RULESET = "kirameki-website-worker-v1"
-_ENGINE_IDENTITY_CACHE: dict[tuple[str, str], tuple[tuple[tuple[int, ...], ...], dict[str, Any]]] = {}
+_ENGINE_IDENTITY_CACHE: dict[tuple[str, str, str, str], tuple[tuple[tuple[int, ...], ...], dict[str, Any]]] = {}
 _BRIDGE_CACHE: dict[str, "KiramekiEngineBridge"] = {}
 
 
@@ -89,6 +91,16 @@ class KiramekiSettings:
     tuning: Mapping[str, Any] = field(default_factory=dict)
     webgpu_package_dir: Path = DEFAULT_WEBGPU_PACKAGE_DIR
     webgpu_adapter: str | None = None
+    mode: str = "website"
+    active_games: int = 64
+    inference_batch_size: int = 128
+    pool_workers: int = 10
+    local_microbatch: int = 128
+    local_max_batch_size: int = 500
+    max_batch_wait_ms: float = 1.0
+    kirameki_batch_buckets: tuple[int, ...] = ()
+    kirameki_compile_mode: str | None = "inductor-cudagraph"
+    kirameki_precision: str = "float32"
 
     @property
     def preset(self) -> dict[str, Any]:
@@ -106,6 +118,13 @@ class KiramekiSettings:
         for source, target in aliases.items():
             if source in entry:
                 entry.setdefault(target, entry.pop(source))
+        if self.mode != "website":
+            entry.update(mateProbeMs=0, ponder=False)
+            if self.mode == "greedy":
+                entry["simulations"] = 0
+            else:
+                entry.setdefault("simulations", int(self.preset["simulations"]))
+                entry["leafBatch"] = int(self.preset["leaf_batch_size"])
         if self.ponder_mode == "fixed_simulations" and self.ponder_simulations:
             base = int(entry.get("simulations", self.preset["simulations"]))
             entry["simulations"] = base + self.ponder_simulations
@@ -137,6 +156,19 @@ class KiramekiSettings:
             "tuning": json.loads(json.dumps(dict(self.tuning), ensure_ascii=False)),
             "effective_tuning": self.effective_tuning(),
         }
+        if self.mode != "website":
+            result.update(mode=self.mode, active_games=self.active_games,
+                          inference_batch_size=self.inference_batch_size)
+        if self.backend in TORCH_POOL_BACKENDS:
+            result.update(
+                pool_workers=self.pool_workers,
+                local_microbatch=self.local_microbatch,
+                local_max_batch_size=self.local_max_batch_size,
+                max_batch_wait_ms=self.max_batch_wait_ms,
+                kirameki_batch_buckets=list(self.kirameki_batch_buckets),
+                kirameki_compile_mode=self.kirameki_compile_mode,
+                kirameki_precision=self.kirameki_precision,
+            )
         if self.backend == "webgpu":
             result.update(
                 webgpu_package_dir=str(self.webgpu_package_dir.resolve()),
@@ -195,7 +227,64 @@ def settings_from_mapping(value: Mapping[str, Any]) -> KiramekiSettings:
     }
     if set(level_tuning) - allowed:
         raise ValueError("kirameki tuning accepts simulation, batch, mate-probe and chance settings only")
+    mode = value.get("mode", "website")
+    if mode not in ("website", "greedy", "turn_search"):
+        raise ValueError("unknown Kirameki mode")
+    if (backend == "ort_cpu" or backend in TORCH_POOL_BACKENDS) and mode == "website":
+        raise ValueError(f"{backend} requires batched Kirameki (greedy or turn_search)")
+    active = value.get("active_games", 64)
+    rows = value.get("inference_batch_size", 128)
+    expected_leaf_batch = int(LEVEL_PRESETS[level_id]["leaf_batch_size"])
+    if mode != "website":
+        if type(active) is not int or active < 1 or type(rows) is not int or rows < 1:
+            raise ValueError("active_games and inference_batch_size must be positive integers")
+        if ponder_mode != "disabled" or ponder_simulations:
+            raise ValueError("batched Kirameki requires ponder disabled")
+        if mode == "turn_search":
+            if backend not in TORCH_POOL_BACKENDS and level_id != "bga1000-v5":
+                raise ValueError("turn_search on wasm_cpu/webgpu/ort_cpu requires bga1000-v5")
+            if rows < expected_leaf_batch:
+                raise ValueError(f"turn_search requires inference_batch_size >= {expected_leaf_batch}")
+        for key, item in level_tuning.items():
+            if key in ("mateProbeMs", "mate_probe_ms") and item == 0:
+                continue
+            if mode == "turn_search":
+                if key == "simulations" and type(item) is int and item > 0:
+                    continue
+                if key in ("leafBatch", "leaf_batch_size") and item == expected_leaf_batch:
+                    continue
+            raise ValueError(f"{mode} cannot override {key} with {item!r}")
+    elif "active_games" in value or "inference_batch_size" in value:
+        raise ValueError("batch settings require greedy or turn_search mode")
+    pool_workers = int(value.get("pool_workers", 10))
+    local_microbatch = int(value.get("local_microbatch", 128))
+    local_max_batch_size = int(value.get("local_max_batch_size", 500))
+    max_batch_wait_ms = float(value.get("max_batch_wait_ms", 1.0))
+    raw_k_buckets = value.get("kirameki_batch_buckets", ())
+    kirameki_batch_buckets = tuple(int(b) for b in raw_k_buckets)
+    kirameki_compile_mode = value.get(
+        "kirameki_compile_mode",
+        "inductor-cudagraph" if backend == "torch_cuda" else None,
+    )
+    kirameki_precision = str(value.get("kirameki_precision", "float32"))
+    if backend in TORCH_POOL_BACKENDS:
+        if pool_workers < 1 or local_microbatch < 1 or local_max_batch_size < 1:
+            raise ValueError("pool_workers, local_microbatch, and local_max_batch_size must be positive")
+        if max_batch_wait_ms < 0:
+            raise ValueError("max_batch_wait_ms must be nonnegative")
+        if kirameki_batch_buckets and (
+            any(b <= 0 for b in kirameki_batch_buckets)
+            or tuple(sorted(set(kirameki_batch_buckets))) != kirameki_batch_buckets
+        ):
+            raise ValueError("kirameki_batch_buckets must be sorted positive integers")
+        if kirameki_compile_mode not in (None, "cudagraph", "inductor-cudagraph", "compiled-cudagraph"):
+            raise ValueError(f"unsupported kirameki_compile_mode: {kirameki_compile_mode!r}")
+        if kirameki_precision not in ("float32", "fp32", "tf32", "bfloat16", "bf16", "float16", "fp16"):
+            raise ValueError(f"unsupported kirameki_precision: {kirameki_precision!r}")
     return KiramekiSettings(
+        mode=mode,
+        active_games=active,
+        inference_batch_size=rows,
         engine_dir=Path(engine_dir).resolve(),
         level_id=str(level_id),
         backend=backend,
@@ -206,6 +295,13 @@ def settings_from_mapping(value: Mapping[str, Any]) -> KiramekiSettings:
         tuning=dict(tuning),
         webgpu_package_dir=Path(webgpu_package_dir).resolve(),
         webgpu_adapter=webgpu_adapter,
+        pool_workers=pool_workers,
+        local_microbatch=local_microbatch,
+        local_max_batch_size=local_max_batch_size,
+        max_batch_wait_ms=max_batch_wait_ms,
+        kirameki_batch_buckets=kirameki_batch_buckets,
+        kirameki_compile_mode=kirameki_compile_mode,
+        kirameki_precision=kirameki_precision,
     )
 
 
@@ -235,12 +331,22 @@ def engine_identity(settings: KiramekiSettings) -> dict[str, Any]:
     manifest = _manifest(settings.engine_dir)
     source_files = (Path(__file__), Path(__file__).with_name("kirameki_engine_host.mjs"),
                     Path(__file__).with_name("kirameki_live.py"))
+    if settings.mode != "website":
+        source_files += tuple(Path(__file__).with_name(name) for name in (
+            "kirameki_batch.py", "kirameki_local_batch.py",
+        ))
+    if settings.backend in TORCH_POOL_BACKENDS:
+        source_files += tuple(Path(__file__).with_name(name) for name in (
+            "kirameki_pool.py", "kirameki_onnx_torch.py",
+        ))
+    if settings.backend == "ort_cpu":
+        source_files += (ORT_PACKAGE_DIR / "package-lock.json",)
     asset_paths = (settings.engine_dir / str(entry["path"]) for entry in manifest["files"])
     stamps = tuple(
         (stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns)
         for stamp in (path.stat() for path in (manifest_path, *source_files, *asset_paths))
     )
-    key = (str(manifest_path), settings.level_id)
+    key = (str(manifest_path), settings.level_id, settings.mode, settings.backend)
     cached = _ENGINE_IDENTITY_CACHE.get(key)
     if cached is not None and cached[0] == stamps:
         return dict(cached[1])
@@ -327,7 +433,7 @@ def _asset_params(settings: KiramekiSettings) -> dict[str, Any]:
         "ortWasm": _file_url(ort_wasm),
         "gpu": {"wasmParts": []},
     }
-    no_gpu = settings.backend == "wasm_cpu"
+    no_gpu = settings.backend != "webgpu"
     if not no_gpu:
         assets["gpu"] = {
             "js": _file_url(pick(prefix="ort.webgpu.min.", suffix=".mjs")),
@@ -343,6 +449,9 @@ def _asset_params(settings: KiramekiSettings) -> dict[str, Any]:
         "threads": settings.threads,
         "noGpu": no_gpu,
         "tuning": settings.effective_tuning(),
+        "mode": settings.mode,
+        "batchRows": settings.inference_batch_size,
+        "levelId": settings.level_id,
         "bench": {"inference": "wasm" if no_gpu else "webgpu"},
     }
 
@@ -351,6 +460,7 @@ class KiramekiEngineBridge:
     """One long-lived Node process hosting the downloaded website worker."""
 
     def __init__(self, settings: KiramekiSettings) -> None:
+        self.mode = settings.mode
         params = _asset_params(settings)
         host = Path(__file__).with_name("kirameki_engine_host.mjs")
         environment = dict(os.environ)
@@ -362,6 +472,7 @@ class KiramekiEngineBridge:
                 json.dumps(
                     {
                         **params,
+                        "ortPackageDir": str(ORT_PACKAGE_DIR.resolve()) if settings.backend == "ort_cpu" else None,
                         "webgpuPackageDir": str(settings.webgpu_package_dir.resolve()),
                         "webgpuAdapter": settings.webgpu_adapter,
                     },
@@ -469,6 +580,8 @@ class KiramekiEngineBridge:
         level_id: str,
         moves: Sequence[str] = (),
     ) -> dict[str, Any]:
+        if self.mode != "website":
+            raise ValueError("use batchStep for greedy and turn_search games")
         if human_seat not in (0, 1):
             raise ValueError("human_seat must be 0 or 1")
         levels = [None, None]
@@ -584,12 +697,9 @@ def _site_pay(action: Mapping[str, Any]) -> tuple[int, ...] | None:
     return None if value is None else tuple(int(item) for item in value)
 
 
-def _followup_action(
-    request: DecisionRequest,
-    chosen: Action,
-    policy: Policy,
-    catalog: Catalog,
-) -> Action | None:
+def _followup_request(
+    request: DecisionRequest, chosen: Action, catalog: Catalog,
+) -> DecisionRequest | None:
     if not isinstance(
         chosen,
         (TakeDistinct, TakePair, BuyMarket, BuyReserved),
@@ -601,16 +711,7 @@ def _followup_action(
         return None
     if following.phase not in (DecisionPhase.PAYMENT, DecisionPhase.RETURN_TOKENS):
         return None
-    follow_request = request_from_observation(
-        build_observation(following, 0, catalog), catalog=catalog
-    )
-    action = policy.choose(follow_request)
-    expected = Pay if following.phase is DecisionPhase.PAYMENT else ReturnTokens
-    if not isinstance(action, expected):
-        raise ValueError(
-            f"local follow-up returned {type(action).__name__}, expected {expected.__name__}"
-        )
-    return action
+    return request_from_observation(build_observation(following, 0, catalog), catalog=catalog)
 
 
 def select_site_action_index(
@@ -622,18 +723,34 @@ def select_site_action_index(
 ) -> tuple[int, Action, Action | None]:
     """Project one exact local policy choice to the website legal index."""
 
-    catalog = catalog or load_default_catalog()
+    steps = _site_action_steps(payload, request, catalog or load_default_catalog())
+    action = None
+    while True:
+        try:
+            decision = steps.send(action)
+        except StopIteration as done:
+            return done.value
+        action = policy.choose(decision)
+
+
+def _site_action_steps(payload, request, catalog):
+    """Suspend on each native decision, including conditional payment/returns."""
     actions = list(payload["state"].get("legal_actions", []))
     if not actions:
         raise ValueError("website payload has no legal actions")
     if len(actions) == 1 and int(actions[0]["type"]) in (5, 6):
         return int(actions[0]["index"]), site_action(actions[0]), None
 
-    chosen = policy.choose(request)
+    chosen = yield request
     followup = None
     phase = request.observation.phase
     if phase is DecisionPhase.MAIN_ACTION:
-        followup = _followup_action(request, chosen, policy, catalog)
+        following = _followup_request(request, chosen, catalog)
+        if following is not None:
+            followup = yield following
+            expected = Pay if following.observation.phase is DecisionPhase.PAYMENT else ReturnTokens
+            if not isinstance(followup, expected):
+                raise ValueError(f"expected {expected.__name__} for local follow-up")
         expected_return = _expected_return(followup)
         expected_pay = tuple(int(v) for v in followup.tokens) if isinstance(followup, Pay) else None
         for action in actions:
@@ -769,8 +886,36 @@ def play_kirameki_game(
 ) -> tuple[MatchResult, dict[str, Any]]:
     """Run one seat-swapped game with Kirameki as the authoritative referee."""
 
+    payload = bridge.new_game(game_seed, human_seat=local_id ^ game_in_pair,
+                              level_id=kirameki.level_id)
+    steps = _game_steps(
+        pair_id=pair_id, game_in_pair=game_in_pair, game_seed=game_seed,
+        policy_seeds=policy_seeds, policy_names=policy_names, local_id=local_id,
+        kirameki=kirameki, catalog=catalog, failure_dir=failure_dir,
+        max_completed_turns=max_completed_turns, payload=payload,
+    )
+    try:
+        event = next(steps)
+        while True:
+            try:
+                if isinstance(event, DecisionRequest):
+                    reply = local_policy.choose(event)
+                elif event is None:
+                    reply = bridge.ai_action()
+                else:
+                    reply = bridge.human_action(event)
+            except Exception as error:
+                event = steps.throw(error)
+            else:
+                event = steps.send(reply)
+    except StopIteration as done:
+        return done.value
+
+
+def _game_steps(*, pair_id, game_in_pair, game_seed, policy_seeds, policy_names,
+                local_id, kirameki, catalog, failure_dir, max_completed_turns, payload):
+    """Yield DecisionRequest, site action index, or None for a site AI move."""
     local_seat = local_id ^ game_in_pair
-    payload = bridge.new_game(game_seed, human_seat=local_seat, level_id=kirameki.level_id)
     main_request: DecisionRequest | None = None
     local_decisions = 0
     ai_decisions = 0
@@ -818,7 +963,7 @@ def play_kirameki_game(
                 snapshot = snapshot_from_payload(payload, catalog)
                 legal = list(state.get("legal_actions", []))
                 if len(legal) == 1 and int(legal[0]["type"]) in (5, 6):
-                    payload = bridge.human_action(int(legal[0]["index"]))
+                    payload = yield int(legal[0]["index"])
                     continue
                 request = request_from_snapshot(
                     snapshot,
@@ -827,11 +972,11 @@ def play_kirameki_game(
                 )
                 if request.observation.phase is DecisionPhase.MAIN_ACTION:
                     main_request = request
-                index, _, _ = select_site_action_index(payload, request, local_policy, catalog=catalog)
-                payload = bridge.human_action(index)
+                index, _, _ = yield from _site_action_steps(payload, request, catalog)
+                payload = yield index
                 local_decisions += 1
             else:
-                payload = bridge.ai_action()
+                payload = yield None
                 main_request = None
                 ai_decisions += 1
 
@@ -1124,6 +1269,16 @@ def evaluate_kirameki_pairs(
     }
     if not tasks:
         return stats
+    if settings.backend in TORCH_POOL_BACKENDS:
+        from .kirameki_pool import evaluate_kirameki_pool
+
+        _parallel_worker_init()
+        return evaluate_kirameki_pool(config, settings, tasks, pair_callback)
+    if settings.mode != "website":
+        from .kirameki_batch import evaluate_batches
+
+        _parallel_worker_init()
+        return evaluate_batches(config, settings, tasks, pair_callback)
     if config.workers == 1:
         _parallel_worker_init()
         for task in tasks:

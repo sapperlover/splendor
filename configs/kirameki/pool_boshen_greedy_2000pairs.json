@@ -1,0 +1,60 @@
+{
+  "policy_a": {
+    "name": "r36_final_greedy",
+    "kind": "greedy_checkpoint",
+    "checkpoint": "runtime/kirameki_256x4_r36_s1024n4_fpu_20261208/checkpoints/final.pt",
+    "inference": {
+      "mode": "eager",
+      "candidate_buckets": [
+        32,
+        48,
+        64
+      ],
+      "precision": "float32",
+      "native_transport": "reused"
+    }
+  },
+  "policy_b": {
+    "name": "宝神_greedy",
+    "kind": "kirameki",
+    "kirameki": {
+      "engine_dir": "runtime/kirameki_engine_20261208",
+      "level_id": "bga1000-v5",
+      "backend": "torch_cuda",
+      "ponder_mode": "disabled",
+      "mode": "greedy",
+      "active_games": 320,
+      "pool_workers": 10,
+      "local_microbatch": 128,
+      "local_max_batch_size": 500,
+      "inference_batch_size": 512,
+      "max_batch_wait_ms": 1.0,
+      "kirameki_batch_buckets": [
+        32,
+        64,
+        128,
+        256,
+        512
+      ],
+      "kirameki_compile_mode": "inductor-cudagraph",
+      "kirameki_precision": "float32",
+      "tuning": {
+        "bga1000-v5": {
+          "mateProbeMs": 0
+        }
+      }
+    }
+  },
+  "pairs": 2000,
+  "seed_start": 2026122100,
+  "workers": 1,
+  "device": "cuda",
+  "max_completed_turns": 400,
+  "progress_every": 100,
+  "summary_every": 200,
+  "bootstrap_resamples": 2000,
+  "bootstrap_seed": 20261221,
+  "metadata": {
+    "purpose": "unified CUDA pool zero-search greedy vs Boshen"
+  }
+}

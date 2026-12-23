@@ -31,12 +31,15 @@ V2 = BASE | dict(architecture="entity_attention_v2", color_v2=True, structured_p
                  value_readout="value_token")
 
 
+V3 = BASE | dict(architecture="entity_attention_v2", color_v2=True, color_v3=True)
+
+
 @pytest.fixture
 def batch():
     return collate_encoded_decisions([encode_decision(GameEngine.new(seed).decision()) for seed in (1, 2)])
 
 
-@pytest.mark.parametrize("config", [BASE, V2, dual_config(BASE), dual_config(V2)])
+@pytest.mark.parametrize("config", [BASE, V2, V3, dual_config(BASE), dual_config(V2)])
 def test_forward_and_branch_isolation(batch, config):
     model = build_actor_critic(config)
     logits, values = model(batch)
@@ -70,7 +73,7 @@ def test_all_presets_and_native_search():
             assert (branch.config.hidden, len(branch.blocks)) == (256, 4)
         scores, value = model(collate_encoded_decisions([encode_decision(request)]))
         assert torch.isfinite(scores).all() and torch.isfinite(value).all()
-        if arm == "combined":
+        if arm in ("combined", "color_v3"):
             policy = NativeChancePUCTSearchPolicy(model, config=MCTSConfig(
                 simulations=2, determinizations=1, root_noise_fraction=0.0, seed=71))
             assert policy.search(request).simulations == 2
@@ -217,7 +220,7 @@ def test_dual_offline_complete_and_resume(archived_config, tmp_path, monkeypatch
     frozen = load_frozen_actor_critic_checkpoint(Path(selected["checkpoint"]))
     for branch, metric in (("policy", "policy_kl"), ("value", "value_loss")):
         row = min(selection["candidates"], key=lambda x: (x["metrics"][metric], x["step"]))
-        source = load_alphazero_checkpoint(row["checkpoint"]).build_model()
+        source = load_alphazero_checkpoint(row["checkpoint"]).build_model().eval().requires_grad_(False)
         index = 0 if branch == "policy" else 1
         torch.testing.assert_close(frozen(batch)[index], source(batch)[index], atol=0, rtol=0)
 
@@ -246,3 +249,28 @@ def test_contextual_routing_before_bfloat16_cast_and_legacy_config(batch):
     shuffled = replace(prepared, candidate_features=prepared.candidate_features.flip(1),
                        candidate_mask=prepared.candidate_mask.flip(1))
     torch.testing.assert_close(model._actor_logits(shuffled, state), (before + delta).flip(1))
+
+
+def test_color_v3_offline_checkpoint(archived_config, tmp_path, batch, monkeypatch):
+    import splendor.offline_outcome as entry
+    monkeypatch.setattr(entry, "source_identity", lambda *_: {"test": True})
+    cfg = replace(archived_config, model_config=V3)
+    run(cfg, tmp_path / "v3")
+    model = load_alphazero_checkpoint(tmp_path / "v3/checkpoints/final.pt").build_model()
+    assert model.config.color_v3
+    local = model.card_groups.local[0].weight
+    action = model.action_groups.projection.weight
+    shared = {id(p) for p in model.shared_encoder_parameters()}
+    assert id(local) in shared and id(action) not in shared
+    scores, value = model(batch)
+    for result in (scores[:, 0], value):
+        grad, = torch.autograd.grad(result.sum(), local, retain_graph=True)
+        assert torch.isfinite(grad).all() and grad.abs().sum() > 0
+    grad, = torch.autograd.grad(scores[:, 0].sum(), action, retain_graph=True)
+    assert torch.isfinite(grad).all() and grad.abs().sum() > 0
+    assert torch.autograd.grad(value.sum(), action, allow_unused=True)[0] is None
+    model.eval().requires_grad_(False)
+    model.configure_inference(precision="bf16", fused_entity_ops=True)
+    scores, value = model(batch)
+    assert torch.isfinite(scores).all() and torch.isfinite(value).all()
+    torch.testing.assert_close(value, model.value_from_state(decision_state_batch(batch)))

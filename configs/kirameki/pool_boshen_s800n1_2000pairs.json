@@ -1,0 +1,80 @@
+{
+  "policy_a": {
+    "name": "r36_final_s800n1_fpu",
+    "kind": "mcts_checkpoint",
+    "checkpoint": "runtime/kirameki_256x4_r36_s1024n4_fpu_20261208/checkpoints/final.pt",
+    "search_backend": "native",
+    "search_config": {
+      "simulations": 800,
+      "determinizations": 1,
+      "fpu_reduction": 0.3,
+      "c_puct": 1.0,
+      "root_noise_fraction": 0.0,
+      "seed": 20261208
+    },
+    "inference": {
+      "mode": "compiled",
+      "compile_mode": "native-cudagraph",
+      "batch_buckets": [
+        64,
+        128,
+        256,
+        500
+      ],
+      "candidate_buckets": [
+        32,
+        48,
+        64
+      ],
+      "compile_failure_policy": "fail_fast",
+      "precision": "float32",
+      "native_transport": "reused"
+    }
+  },
+  "policy_b": {
+    "name": "宝神_800_b8",
+    "kind": "kirameki",
+    "kirameki": {
+      "engine_dir": "runtime/kirameki_engine_20261208",
+      "level_id": "bga1000-v5",
+      "backend": "torch_cuda",
+      "ponder_mode": "disabled",
+      "mode": "turn_search",
+      "active_games": 640,
+      "pool_workers": 12,
+      "local_microbatch": 128,
+      "local_max_batch_size": 500,
+      "inference_batch_size": 1024,
+      "max_batch_wait_ms": 1.0,
+      "kirameki_batch_buckets": [
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024
+      ],
+      "kirameki_compile_mode": "inductor-cudagraph",
+      "kirameki_precision": "float32",
+      "tuning": {
+        "bga1000-v5": {
+          "mateProbeMs": 0,
+          "simulations": 800,
+          "leafBatch": 8
+        }
+      }
+    }
+  },
+  "pairs": 2000,
+  "seed_start": 2026122100,
+  "workers": 1,
+  "device": "cuda",
+  "max_completed_turns": 400,
+  "progress_every": 20,
+  "summary_every": 100,
+  "bootstrap_resamples": 2000,
+  "bootstrap_seed": 20261221,
+  "metadata": {
+    "purpose": "unified CUDA pool matched main-turn budget vs Boshen, greedy follow-ups, no mate probe or ponder"
+  }
+}

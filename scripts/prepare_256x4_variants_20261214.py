@@ -19,6 +19,7 @@ MODELS = {
     "color_market": COLOR,
     "structured": COLOR | {"structured_policy": "contextual"},
     "color_v2": COLOR | {"color_v2": True},
+    "color_v3": COLOR | {"color_v2": True, "color_v3": True},
     "structured_color_v2": COLOR | {"color_v2": True, "structured_policy": "contextual"},
     "value_token": COLOR | {"value_readout": "value_token"},
     "combined": {

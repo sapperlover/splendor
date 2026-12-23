@@ -6,6 +6,7 @@
 
 | 批次 | 状态记录（各批次以其操作时间为准） | 内容与长期记录 |
 | --- | --- | --- |
+| 20261223 | 已外置至`/media/lc/T7/splendor/archive-20261223.tar.zst`，9.8618GiB，旁有SHA256；释放原件16.6552GiB并清理历史冷链接1.8664GiB及缓存 | 本机剩余`runs/`对局（129,912局）、权重（473个）、日志/评测（95,123份）及`runtime/kirameki_suite_20261031`（9,990份）；仅留最小测试/人机权重与宝系列引擎，不再保留冷符号链接；[范围、校验与恢复](../artifacts/repository_archive_20261223/README.md) |
 | 20261124 | 已外置至`/media/lc/T7/splendor/archive-20261124.tar.zst`，4.9205GiB，旁有SHA256；扣除链接净释放6.6236GiB | 74个MC／λ普通模型、14份已完成主日志、30份旧回放快照、93537个旧104k Train；近期60k／新λ输入／全部固定留出及关键模型保留；[范围、校验与恢复](../artifacts/repository_archive_20261124/README.md) |
 | 20261101 | 已外置至`/media/lc/T7/splendor/archive-20261101.tar.zst`，10.9485GiB，旁有SHA256；扣除链接净释放13.7371GiB | 1084个离线／在线普通模型、95个工程模型、3份已结束逐步日志、63038个淘汰训练局、170323份原始评测明细；初始64k／活动60k／共享104k／全部固定留出及恢复点保留；[范围、校验与恢复](../artifacts/repository_archive_20261101/README.md) |
 | 20261025 | 已外置至`/media/lc/T7/splendor/archive-20261025.tar.zst`，8.8359GiB，旁有SHA256；净释放11.0557GiB | 四组完成离线的672个普通checkpoint、4份逐步主日志和原80000局NPZ；全部关键模型及当前在线依赖保留；[范围与恢复](../artifacts/repository_archive_20261025/README.md) |

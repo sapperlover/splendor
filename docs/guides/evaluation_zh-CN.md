@@ -266,4 +266,6 @@ conda run --no-capture-output -n splendor env PYTHONPATH=src \
 
 ## Kirameki 宝神／宝凰固定配对
 
+2026-12-21 新增 [三组跨局批处理配置](kirameki_engine_evaluation_zh-CN.md)。双方 greedy 对宝神和宝凰，或本方 S800N1（总 800）对宝神 800 次、单树 batch 8。新模式关闭斩杀和 ponder，仅主行动可搜索。每组 2,000 pair，使用单独的跨局调度，省略顶层 `execution`。以下是原逐局模式。
+
 下载的网站原生引擎已接入固定配对评测，支持 checkpoint 对 `bga1000-v5`（宝神）和 `phoenix-v1`（宝凰）的成对种子、座位交换、pair JSONL、summary、resume 和资产身份校验。对手推理可用 WASM CPU 或 WebGPU，本方可用 PyTorch CPU 或 CUDA。宝凰使用显式 `disabled` 或固定额外模拟预算处理网站的墙钟 ponder。配置、命令、终局斩杀证据和限制见[宝神和宝凰离线评测](kirameki_engine_evaluation_zh-CN.md)。

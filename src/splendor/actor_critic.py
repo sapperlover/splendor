@@ -657,7 +657,9 @@ def model_config_from_dict(config: dict[str, Any] | ActorCriticConfig):
         from .entity_attention import EntityAttentionConfig
         return EntityAttentionConfig(**values)
     if architecture == "entity_attention_v2":
-        from .entity_attention import EntityAttentionV2Config
+        from .entity_attention import ColorV3Config, EntityAttentionV2Config
+        if "color_v3" in values:
+            return ColorV3Config(**values)
         return EntityAttentionV2Config(**values)
     if architecture == "entity_attention_dual_v1":
         from .entity_attention import EntityAttentionDualConfig

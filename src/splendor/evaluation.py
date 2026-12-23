@@ -341,6 +341,27 @@ class FixedEvaluationConfig:
                 raise ValueError("Kirameki game seeds must be unsigned 32-bit integers")
             if self.execution is not None:
                 raise ValueError("Kirameki evaluation does not support batched GPU execution")
+            from .kirameki_engine import TORCH_POOL_BACKENDS, settings_from_mapping
+
+            settings = settings_from_mapping(self.policy_a.kirameki or self.policy_b.kirameki or {})
+            if settings.mode != "website":
+                if self.workers != 1 or self.policy_b.kind != "kirameki":
+                    raise ValueError("batched Kirameki requires workers=1 and Kirameki as policy_b")
+                if settings.mode == "greedy":
+                    if self.policy_a.kind != "greedy_checkpoint":
+                        raise ValueError("Kirameki greedy requires a greedy_checkpoint opponent")
+                else:
+                    search = self.policy_a.search_config or {}
+                    if settings.backend in TORCH_POOL_BACKENDS:
+                        if (self.policy_a.search_backend not in ("native", "native_chance")
+                                or int(search.get("simulations", 0)) <= 0
+                                or search.get("root_noise_fraction") != 0):
+                            raise ValueError("torch pool turn_search requires native/native_chance search with zero root noise")
+                    elif (self.policy_a.search_backend != "native"
+                            or search.get("simulations") != settings.effective_simulations()
+                            or search.get("determinizations") != 1
+                            or search.get("root_noise_fraction") != 0):
+                        raise ValueError("turn_search requires equal native SxN1 budgets and zero root noise")
         if self.execution is not None:
             pooled = self.execution.get("backend") == "native_cuda_pool"
             if pooled:
